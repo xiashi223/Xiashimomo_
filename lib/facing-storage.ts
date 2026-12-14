@@ -200,6 +200,7 @@ export function facingCgDisplayRounds(settings?: FacingAutoVisualSettings) {
   return Math.max(0, Math.min(interval - 1, value));
 }
 export function isFacingCgVisible(meeting: FacingMeeting, settings?: FacingAutoVisualSettings) {
+  if (meeting.customCg) return true;
   const visual = meeting.visual;
   if (!visual?.replacement || (!visual.manual && visual.sceneName !== facingMeetingPosition(meeting).sceneName) || visual.hidden) return false;
   return visual.manual === true || settings?.enabled === true && facingCgDisplayRounds(settings)>0 && (visual.displayStarted === false || facingCompletedRounds(meeting) - (visual.shownAtRound ?? visual.round ?? 0) < facingCgDisplayRounds(settings));
@@ -214,13 +215,36 @@ export async function markFacingCgShown(meetingId:string,assetId:string):Promise
   });
   return saved;
 }
+export async function setFacingCustomCg(meetingId: string, asset?: FacingAsset): Promise<FacingMeeting> {
+  let saved!: FacingMeeting;
+  await kvUpdatePersisted(FACING_MEETING_PREFIX + meetingId, raw => {
+    const current = readJson<FacingMeeting | null>(raw, null);
+    if (!current || current.deletedAt) throw new Error("见面记录不存在。");
+    if (asset && (!asset.generated || asset.userIdentityId != null && asset.userIdentityId !== current.identityId
+      || !facingParticipantIds(current).some(id => id === asset.characterId || asset.participantIds?.includes(id)))) {
+      throw new Error("这张 CG 不属于当前见面角色。");
+    }
+    saved = { ...current, customCg: asset ? { assetId: asset.id, characterId: asset.characterId } : undefined };
+    return JSON.stringify(saved);
+  });
+  return saved;
+}
+
+export async function setFacingCgFailure(meetingId: string, failure?: FacingMeeting["failedCg"]) {
+  await kvUpdatePersisted(FACING_MEETING_PREFIX + meetingId, raw => {
+    const current = readJson<FacingMeeting | null>(raw, null);
+    if (!current || current.deletedAt) return raw ?? "null";
+    return JSON.stringify({ ...current, failedCg: failure });
+  });
+}
+
 export async function toggleFacingCg(meetingId: string, show: boolean): Promise<FacingMeeting> {
   let saved!: FacingMeeting;
   await kvUpdatePersisted(FACING_MEETING_PREFIX + meetingId, raw => {
     const current = readJson<FacingMeeting | null>(raw, null);
     if (!current || current.deletedAt) throw new Error("见面记录不存在。");
     const cg=current.visual?.replacement?current.visual:current.lastCg;
-    saved = {...current, visual: cg ? {...cg, manual: show, hidden: !show} : undefined};
+    saved = {...current, customCg: undefined, visual: cg ? {...cg, manual: show, hidden: !show} : undefined};
     return JSON.stringify(saved);
   });
   return saved;
@@ -438,6 +462,8 @@ export type FacingMeeting = {
   mergedFrom?: string[];
   mapContext?: { atlasId: string; placeId: string; participantIds: string[]; secret: boolean; description: string; sceneName?: string; arrival?: import("./facing-arrival").FacingArrival };
   lastCg?: FacingMeeting["visual"];
+  customCg?: { assetId: string; characterId: string };
+  failedCg?: { turnId: string; message: string };
   visual?: { assetId: string; activityId: string; sceneName: string; expiresAt?: number; replacement?: boolean; round?: number; shownAtRound?: number; manual?: boolean; hidden?: boolean; displayStarted?: boolean; characterId?: string };
 };
 
@@ -681,7 +707,7 @@ export async function applyFacingVisual(meetingId: string, anchor: FacingTurn, a
       saved = { ...meeting, visual: { assetId: asset.id, activityId, sceneName: location,
         replacement: mode === "replacement", displayStarted: mode === "replacement" ? false : undefined, characterId: asset.characterId, shownAtRound: facingCompletedRounds(meeting), round: generationRound ?? facingCompletedRounds(meeting), expiresAt: mode === "brief" ? Date.now() + asset.durationMs : undefined } };
     }
-    if(saved?.visual?.replacement)saved.lastCg=saved.visual;
+    if (saved?.visual?.replacement) { saved.lastCg = saved.visual; saved.customCg = undefined; saved.failedCg = undefined; }
     return saved ? JSON.stringify(saved) : raw!;
   });
   return saved;

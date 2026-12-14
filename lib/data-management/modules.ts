@@ -191,6 +191,7 @@ const PRIMARY_DATA_MODULES: DataModuleDefinition[] = [
           "ai_phone_mem_core_count_",
           "ai_phone_mem_last_core_sum_",
           "ai_phone_manual_short_term_memory:",
+          "ai_phone_memory_calendar_v1:",
           "ai_phone_hidden_short_term_memory:",
           "ai_phone_memory_source_deletions_v1:",
           "note_wall_events_",

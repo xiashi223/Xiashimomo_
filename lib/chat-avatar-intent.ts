@@ -24,15 +24,16 @@ function isAvatarChangeIntent(text: string): boolean {
     return AVATAR_INTENT_PATTERNS.some(pattern => pattern.test(normalized));
 }
 
-function isUserImage(message: ChatMessage): boolean {
+export function isUserAvatarImage(message: ChatMessage): boolean {
     return message.role === "user"
+        && !message.isRetracted
         && Boolean(message.mediaUrl)
         && (message.mediaType === "image"
             || (message.mediaType === "media_file" && message.mediaData?.fileType === "image"));
 }
 
 function unresolvedImageForCharacter(message: ChatMessage, characterId?: string): boolean {
-    if (!isUserImage(message)) return false;
+    if (!isUserAvatarImage(message)) return false;
     if (message.mediaData?.avatarRecommendationForCharacterId
         && message.mediaData.avatarRecommendationForCharacterId !== characterId) return false;
     return message.mediaData?.avatarRecommendationStatus !== "accepted"
@@ -84,7 +85,7 @@ export function findUserAvatarChangeIntent(
         const message = sessionMessages[index];
         if (message.role === "assistant") break;
         currentTurnStart = index;
-        if (message.role === "user") currentTurn.unshift(message);
+        if (message.role === "user" && !message.isRetracted) currentTurn.unshift(message);
     }
     if (currentTurn.length === 0) return null;
 
@@ -94,7 +95,10 @@ export function findUserAvatarChangeIntent(
         .join("\n");
     if (!isAvatarChangeIntent(intentText)) return null;
 
-    let image = [...currentTurn].reverse().find(message => unresolvedImageForCharacter(message, characterId));
+    const quoteId = [...currentTurn].reverse().find(message => message.mediaData?.quoteMessageId)?.mediaData?.quoteMessageId;
+    const quoted = quoteId ? sessionMessages.find(message => message.id === quoteId) : undefined;
+    let image = quoted && unresolvedImageForCharacter(quoted, characterId) ? quoted
+        : [...currentTurn].reverse().find(message => unresolvedImageForCharacter(message, characterId));
     if (!image) {
         const reference = currentTurn[currentTurn.length - 1];
         const lookbackStart = Math.max(0, currentTurnStart - AVATAR_INTENT_LOOKBACK_MESSAGES);
@@ -133,12 +137,15 @@ export function inferAvatarDecisionFromReply(text: string): "accepted" | "declin
     if (!normalized) return null;
     if (/[\[【]\s*拒绝头像推荐\s*[\]】]/.test(normalized)) return "declined";
     if (/[\[【]\s*接受头像推荐\s*[\]】]/.test(normalized)) return "accepted";
-    if (/(?:不想|不愿|不要|不用|别|不换|算了|拒绝|还是算了).{0,10}(?:头像|这张|照片|图片|它)?/.test(normalized)
-        || /(?:头像|这张|照片|图片|它).{0,10}(?:不想|不愿|不要|不用|不换|算了|拒绝)/.test(normalized)) {
+    if (/(?:还没|尚未|还未|没有)(?:来得及|来得急)?(?:换|改|设成|设为)/.test(normalized)) return null;
+    if (/(?:不想|不愿|不打算|不准备|不必|先不|暂时不|还不|不会|不)(?:再|现在|马上)?(?:换|改|设成|设为|用这张|采用)/.test(normalized)
+        || /(?:^|[。！？！，、；])(?:还是)?(?:算了|不用了|不换了|拒绝)[。！？！，、；]*$/.test(normalized)
+        || /(?:继续|保留|沿用)(?:用|使用)?(?:我)?(?:现在|原来|之前|原本)的?头像/.test(normalized)) {
         return "declined";
     }
-    if (/(?:就用|换上|换成|设成|设为|当作头像|用作头像|收下|采用).{0,10}(?:这张|照片|图片|它|头像)?/.test(normalized)
-        || /(?:这张|照片|图片|它).{0,12}(?:就用|换上|换成|设成|设为|当头像|收下|采用)/.test(normalized)) {
+    if (/(?:换好(?:了|啦|咯)|换完了|换上了|已经换(?:好|上|成|了))/.test(normalized)
+        || /(?:这张|照片|图片|头像).{0,12}(?:就用|换上|换成|设成|设为|当头像|收下|采用)/.test(normalized)
+        || /(?:就用|换上|换成|设成|设为|采用).{0,6}(?:这张|照片|图片|它)|(?:当作|用作|当成)(?:我的)?头像/.test(normalized)) {
         return "accepted";
     }
     return null;

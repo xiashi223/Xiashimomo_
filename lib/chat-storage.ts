@@ -8,12 +8,15 @@ import {
     dbReplaceContacts, dbReplaceSessions, dbBulkPutMessages,
 } from "./chat-db";
 import { resolveUserIdentity } from "./settings-storage";
-import { loadCharacters, saveCharacters } from "./character-storage";
+import { loadCharacters, saveRecommendedChatAvatar } from "./character-storage";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
 import { emitChatPluginEvent, runChatPluginTransformSync } from "./chat-plugin-hooks";
 import { parseAIResponse } from "./rich-message-parser";
 import { extractTextToolDirectiveText } from "./text-tool-protocol";
-import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply } from "./chat-avatar-intent";
+import { findUserAvatarChangeIntent, inferAvatarDecisionFromReply, isUserAvatarImage } from "./chat-avatar-intent";
+import { getChatImageFromIndexedDB } from "./chat-asset-storage";
+import { isMediaStoreRef, loadMediaBlob } from "./media-cache-storage";
+import { fileToUserAvatarDataUrl } from "./user-avatar-image";
 import { loadChatScope, resolveChatAccountUserIdentity } from "./chat-scope-storage";
 import type { Character } from "./character-types";
 import type { ChineseThinkingPromptLength } from "./chinese-thinking-prompt";
@@ -518,6 +521,7 @@ export const CHAT_APP_SETTINGS_UPDATED_EVENT = "chat-app-settings-updated";
 export const CHAT_MESSAGE_PUSHED_EVENT = "chat-message-pushed";
 export const CHAT_MESSAGES_DELETED_EVENT = "chat-messages-deleted";
 export const CHAT_REQUEST_REPLY_EVENT = "chat-request-reply";
+export const CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT = "chat-avatar-recommendation-resolved";
 /** 长按编辑整批回复后重建消息：携带新消息与编辑后的原文，供云同步回写。 */
 export const CHAT_RESPONSE_BATCH_REPLACED_EVENT = "chat-response-batch-replaced";
 
@@ -543,59 +547,68 @@ export function markChatSessionRead(sessionId: string): void {
     }
 }
 
-const AVATAR_ACCEPT_RE = /[\[【]\s*接受头像推荐\s*[\]】]/;
-const AVATAR_DECLINE_RE = /[\[【]\s*拒绝头像推荐\s*[\]】]/;
+const applyingAvatarRecommendations = new Set<string>();
 
-function resolvePendingAvatarRecommendation(message: ChatMessage): void {
-    if (message.role !== "assistant" || !message.rawResponseText) return;
-
-    const session = _sessionsCache.find(item => item.id === message.sessionId);
-    if (!session || session.isGroup) return;
-    const legacyRecommendation = [..._messagesCache].reverse().find(item =>
-        item.sessionId === message.sessionId
-        && item.role === "user"
-        && item.mediaType === "image"
-        && item.mediaData?.avatarRecommendationForCharacterId === session.contactId
-        && item.mediaData?.avatarRecommendationStatus === "pending"
-        && Boolean(item.mediaUrl),
-    );
-    const recommendation = legacyRecommendation
-        || findUserAvatarChangeIntent(_messagesCache, message.sessionId, session.contactId)?.image;
-    if (!recommendation) return;
-
-    const explicitAccepted = AVATAR_ACCEPT_RE.test(message.rawResponseText);
-    const explicitDeclined = AVATAR_DECLINE_RE.test(message.rawResponseText);
-    const inferredDecision = !explicitAccepted && !explicitDeclined
-        ? inferAvatarDecisionFromReply(`${message.rawResponseText}\n${message.content}`)
-        : null;
-    const accepted = explicitAccepted || inferredDecision === "accepted";
-    const declined = explicitDeclined || inferredDecision === "declined";
-    if (!accepted && !declined) return;
-
-    recommendation.mediaData = {
-        ...recommendation.mediaData,
-        avatarRecommendationForCharacterId: session.contactId,
-        avatarRecommendationStatus: accepted ? "accepted" : "declined",
-    };
-    dbPutMessage(recommendation);
-
-    if (accepted && recommendation.mediaUrl) {
-        const characters = loadCharacters();
-        const index = characters.findIndex(character => character.id === session.contactId);
-        if (index >= 0) {
-            characters[index] = {
-                ...characters[index],
-                avatar: recommendation.mediaUrl,
-                updatedAt: new Date().toISOString(),
-            };
-            saveCharacters(characters);
-        }
+async function resolveAvatarImage(ref: string): Promise<string | null> {
+    if (isMediaStoreRef(ref)) {
+        const media = await loadMediaBlob(ref);
+        return media?.blob.size && media.mimeType.startsWith("image/")
+            ? fileToUserAvatarDataUrl(media.blob) : null;
     }
+    const image = ref.startsWith("asset://") ? await getChatImageFromIndexedDB(ref.slice(8)) : ref;
+    return image && /^(?:data:image\/|https?:\/\/)/i.test(image) ? image : null;
+}
 
-    if (typeof window !== "undefined") {
-        window.dispatchEvent(new CustomEvent("chat-avatar-recommendation-resolved", {
-            detail: { sessionId: message.sessionId, accepted },
-        }));
+async function resolvePendingAvatarRecommendation(message: ChatMessage): Promise<void> {
+    if (message.role !== "assistant" || !message.rawResponseText || message.status === "rejected") return;
+    const session = _sessionsCache.find(item => item.id === message.sessionId);
+    if (!session || session.isGroup || session.isBlacklisted) return;
+
+    const sessionMessages = loadChatMessages(message.sessionId);
+    const recommendation = findUserAvatarChangeIntent(sessionMessages, message.sessionId, session.contactId)?.image
+        ?? [...sessionMessages].reverse().find(item => isUserAvatarImage(item)
+            && item.mediaData?.avatarRecommendationForCharacterId === session.contactId
+            && item.mediaData?.avatarRecommendationStatus === "pending");
+    const sourceUrl = recommendation?.mediaUrl;
+    if (!recommendation || !sourceUrl || applyingAvatarRecommendations.has(recommendation.id)) return;
+
+    const decision = inferAvatarDecisionFromReply(message.rawResponseText);
+    if (!decision) return;
+
+    const report = (accepted: boolean, error?: string) => {
+        if (typeof window !== "undefined") {
+            window.dispatchEvent(new CustomEvent(CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT, {
+                detail: { sessionId: message.sessionId, accepted, error },
+            }));
+        }
+    };
+
+    applyingAvatarRecommendations.add(recommendation.id);
+    try {
+        if (decision === "accepted") {
+            const character = loadCharacters().find(item => item.id === session.contactId);
+            const avatar = character && await resolveAvatarImage(sourceUrl);
+            if (!character || !avatar) throw new Error("头像未更新，找不到原图，请重新发送。");
+            const latestSession = _sessionsCache.find(item => item.id === session.id);
+            const latestImage = _messagesCache.find(item => item.id === recommendation.id);
+            if (!latestSession || latestSession.isBlacklisted || !latestImage || latestImage.isRetracted || latestImage.mediaUrl !== sourceUrl) return;
+            if (!await saveRecommendedChatAvatar(character, avatar)) {
+                throw new Error("头像未更新，头像设置已经变化。");
+            }
+        }
+        const latestImage = _messagesCache.find(item => item.id === recommendation.id);
+        if (latestImage) {
+            updateMessageMediaData(latestImage.id, {
+                ...latestImage.mediaData,
+                avatarRecommendationForCharacterId: session.contactId,
+                avatarRecommendationStatus: decision,
+            });
+        }
+        report(decision === "accepted");
+    } catch (error) {
+        report(false, error instanceof Error ? error.message : "头像保存失败，请重试。");
+    } finally {
+        applyingAvatarRecommendations.delete(recommendation.id);
     }
 }
 
@@ -1560,7 +1573,7 @@ export function pushChatMessage(msg: Omit<ChatMessage, "id" | "createdAt" | "sta
     _messagesCache.push(newMsg);
     rememberMessageOrder(newMsg);
     dbPutMessage(newMsg);
-    resolvePendingAvatarRecommendation(newMsg);
+    void resolvePendingAvatarRecommendation(newMsg);
 
     // Auto update session last message only for records that can produce a list preview.
     // 优化：直接增量更新内存会话缓存并异步写单条，避免每次发送都走 loadChatSessions +

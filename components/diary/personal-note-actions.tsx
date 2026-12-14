@@ -3,6 +3,7 @@
 import { loadPersonalNoteRemember, savePersonalNoteRemember } from "@/lib/personal-note-timer-settings";
 import { useEffect, useId, useRef, useState } from "react";
 import { BookOpenText, ChevronLeft, Eye, Send, Settings2, X } from "lucide-react";
+import { formatIsoDate } from "@/lib/calendar-utils";
 import { ChatFallbackAvatar } from "@/components/chat/chat-fallback-avatar";
 import { loadCharacters } from "@/lib/character-storage";
 import { resolveChatCharacterAvatar } from "@/lib/chat-storage";
@@ -118,7 +119,7 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
   const locked = useRef(false);
   const liveText = useRef("");
   const [selection, setSelection] = useState(() => new Set(action.selectedId ? [action.selectedId] : []));
-  const [characterId, setCharacterId] = useState("");
+  const [characterIds, setCharacterIds] = useState<string[]>([]);
   const [query, setQuery] = useState("");
   const [premiseInput, setPremise] = useState("");
   const [mode, setMode] = useState<NotePeekMode>(() => loadPersonalNotePeekPreferences().mode);
@@ -141,7 +142,7 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
     }
   });
   const { notes, characters } = catalog;
-  const recipient = characters.find(character => character.id === characterId);
+  const recipient = characters.find(character => character.id === characterIds[0]);
   const shownCharacters = characters.filter(character => `${character.name} ${character.originalName}`.toLowerCase().includes(query.trim().toLowerCase()));
 
   useEffect(() => {
@@ -177,7 +178,6 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
   });
 
   const persist = async (entry: NoteReaction & { memoryExcerpt?: string }) => {
-    controller.current = null;
     setResult(entry);
     setPendingSave(entry);
     await savePersonalNoteReaction(entry, remember);
@@ -207,41 +207,50 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
     const run = new AbortController();
     controller.current = run;
     liveText.current = "";
-    const entry = {
-      characterName: recipient.name,
-      notes: notes.filter(note => selection.has(note.id)).map(note => ({ id: note.id, kind: note.kind, title: personalNoteTitle(note), date: note.date })),
-      premise: premiseInput.trim() || NOTE_PEEK_PREMISES[mode], text: "", mode,
-    };
-    setResult(entry);
+    const selectedNotes = notes.filter(note => selection.has(note.id));
+    const failures: string[] = [];
+    const failedIds = new Set<string>();
     setStage("running");
     try {
-      const reaction = await generatePersonalNoteReaction(identityId, ids, recipient.id, entry.premise, run.signal, text => {
-        if (run.signal.aborted) return;
-        liveText.current = text;
-        setResult(previous => previous ? { ...previous, text } : previous);
-      }, undefined, mode);
-      await persist(reaction);
-      setStage("result");
-    } catch (reason) {
-      if (run.signal.aborted) {
-        if (!liveText.current) {
-          setResult(null);
-          setStage("select");
-        } else {
-          const partial = {
-            ...entry, id: createNoteReactionId(), characterId: recipient.id, identityId,
-            createdAt: new Date().toISOString(), text: liveText.current, stopped: true, trigger: "manual" as const,
-            memoryExcerpt: personalNoteMemoryExcerpt(notes.filter(note => selection.has(note.id))),
-          };
-          try { await persist(partial); }
-          catch (saveError) { setError(saveError instanceof Error ? saveError.message : "保存失败，请重试。"); }
-          setStage("result");
+      for (const characterId of characterIds) {
+        if (run.signal.aborted) break;
+        const character = characters.find(item => item.id === characterId);
+        if (!character) continue;
+        liveText.current = "";
+        const entry = {
+          characterName: character.name,
+          notes: selectedNotes.map(note => ({ id: note.id, kind: note.kind, title: personalNoteTitle(note), date: note.date })),
+          premise: premiseInput.trim() || NOTE_PEEK_PREMISES[mode], text: "", mode,
+        };
+        setResult(entry);
+        let reaction: (NoteReaction & { memoryExcerpt?: string }) | undefined;
+        try {
+          reaction = await generatePersonalNoteReaction(identityId, ids, character.id, entry.premise, run.signal, text => {
+            if (run.signal.aborted) return;
+            liveText.current = text;
+            setResult(previous => previous ? { ...previous, text } : previous);
+          }, undefined, mode);
+        } catch (reason) {
+          if (run.signal.aborted && liveText.current) {
+            reaction = {
+              ...entry, id: createNoteReactionId(), characterId: character.id, identityId,
+              createdAt: new Date().toISOString(), text: liveText.current, stopped: true, trigger: "manual",
+              memoryExcerpt: personalNoteMemoryExcerpt(selectedNotes),
+            };
+          } else if (!run.signal.aborted) {
+            failedIds.add(character.id);
+            failures.push(`${character.name}：${reason instanceof Error ? reason.message : "生成失败"}`);
+          }
         }
-      } else {
-        setError(reason instanceof Error ? reason.message : "生成失败，请重试。");
-        setStage("result");
+        if (reaction) await persist(reaction);
       }
+      if (failures.length) setError(failures.join("；"));
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : "保存失败，请重试。";
+      setError([...failures, message].join("；"));
     } finally {
+      if (failedIds.size) setCharacterIds(previous => previous.filter(id => failedIds.has(id)));
+      setStage("result");
       controller.current = null;
       locked.current = false;
     }
@@ -280,9 +289,11 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
             </label>
             <div className="note-action-characters">
               {shownCharacters.map(character => <button type="button" key={character.id}
-                aria-pressed={characterId === character.id} onClick={() => setCharacterId(character.id)}>
+                aria-pressed={characterIds.includes(character.id)} onClick={() => setCharacterIds(previous =>
+                  !isPeek ? [character.id] : previous.includes(character.id) ? previous.filter(id => id !== character.id) : [...previous, character.id]
+                )}>
                 <span className="chat-contact-avatar">{character.avatar ? <img src={character.avatar} alt="" /> : <ChatFallbackAvatar />}</span>
-                <span>{character.name}</span>
+                <span>{character.name}{isPeek && characterIds.includes(character.id) ? ` · ${characterIds.indexOf(character.id) + 1}` : ""}</span>
               </button>)}
               {shownCharacters.length === 0 && <p className="note-reaction-soft">{characters.length ? "没有匹配的角色" : "暂无可选角色"}</p>}
             </div>
@@ -309,7 +320,7 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
         {(error || catalog.error) && <p className="note-action-error" role="alert">{error || catalog.error}</p>}
         <footer className="note-action-footer">
           {stage === "select" ? <>
-            <span>已选 {selection.size} 条</span>
+            <span>已选 {selection.size} 条{isPeek ? ` · ${characterIds.length} 位角色` : ""}</span>
             <button type="button" className="diary-entry-confirm-btn" disabled={!recipient || !selection.size || sending} onClick={() => void start()}>
               {isPeek ? <Eye size={16} /> : <Send size={16} />}
               {sending ? "发送中…" : isPeek ? "生成心声" : "发送到私聊"}
@@ -331,6 +342,8 @@ export function PersonalNoteActionDialog({ action, identityId, onClose, onNotice
 export function PersonalNoteReactionHistory({ identityId, onBack }: { identityId: string | null; onBack: () => void }) {
   const [active, setActive] = useState<NoteReaction | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [characterFilter, setCharacterFilter] = useState("");
+  const [dateFilter, setDateFilter] = useState("");
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState("");
@@ -364,6 +377,19 @@ export function PersonalNoteReactionHistory({ identityId, onBack }: { identityId
   }, []);
   try { items = loadPersonalNoteReactions(identityId); }
   catch (reason) { error = reason instanceof Error ? reason.message : "读取失败，请重试。"; }
+  const roleOptions = new Map(items.map(item => [item.characterId, item.characterName]));
+  const dateKey = (item: NoteReaction) => {
+    const date = new Date(item.createdAt);
+    return Number.isNaN(date.getTime()) ? "日期不详" : formatIsoDate(date);
+  };
+  const groups = new Map<string, NoteReaction[]>();
+  for (const item of items) {
+    const date = dateKey(item);
+    if ((characterFilter && item.characterId !== characterFilter) || (dateFilter && date !== dateFilter)) continue;
+    const group = groups.get(date) ?? [];
+    group.push(item);
+    groups.set(date, group);
+  }
   return (
     <section className="diary-app diary-entry-app note-reaction-history">
       <header className="diary-app-header" inert={Boolean(active || settingsOpen)}>
@@ -372,9 +398,19 @@ export function PersonalNoteReactionHistory({ identityId, onBack }: { identityId
         <button type="button" className="diary-icon-btn" aria-label="观后感设置" onClick={() => setSettingsOpen(true)}><Settings2 size={19}/></button>
       </header>
       <main className="diary-entry-main" inert={Boolean(active || settingsOpen)}>
-        {error ? <p className="note-action-error" role="alert">{error}</p> : items.length
-          ? <div className="diary-entry-list">
-            {items.map(entry => <button type="button" className="diary-entry-card" key={entry.id} onClick={() => setActive(entry)}>
+        {!!items.length && <div className="note-reaction-history-filters">
+          <label>角色<select value={characterFilter} onChange={event => setCharacterFilter(event.target.value)}>
+            <option value="">全部角色</option>
+            {[...roleOptions].map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+          </select></label>
+          <label>日期<input aria-label="筛选偷看日期" type="date" value={dateFilter} onChange={event => setDateFilter(event.target.value)} /></label>
+          {(characterFilter || dateFilter) && <button type="button" onClick={() => { setCharacterFilter(""); setDateFilter(""); }}>清空筛选</button>}
+        </div>}
+        {error ? <p className="note-action-error" role="alert">{error}</p> : groups.size
+          ? [...groups].map(([date, entries]) => <section className="note-reaction-date-group" key={date}>
+            <h2>{date === "日期不详" ? date : new Date(`${date}T12:00:00`).toLocaleDateString("zh-CN")}</h2>
+            <div className="diary-entry-list">
+            {entries.map(entry => <button type="button" className="diary-entry-card" key={entry.id} onClick={() => setActive(entry)}>
               <strong>{entry.characterName}</strong>
               <span className="diary-entry-card-text">{entry.text.slice(0, 95)}</span>
               <span className="diary-entry-card-meta">
@@ -382,7 +418,7 @@ export function PersonalNoteReactionHistory({ identityId, onBack }: { identityId
                 <time dateTime={entry.createdAt}>{new Date(entry.createdAt).toLocaleDateString("zh-CN")}</time>
               </span>
             </button>)}
-          </div> : <div className="diary-entry-empty"><BookOpenText size={32} strokeWidth={1.5} /><h2>还没有偷看观后感</h2></div>}
+          </div></section>) : <div className="diary-entry-empty"><BookOpenText size={32} strokeWidth={1.5} /><h2>{items.length ? "没有符合筛选条件的记录" : "还没有偷看观后感"}</h2></div>}
       </main>
       {settingsOpen && <NotePeekSettings onClose={() => setSettingsOpen(false)}/>}
       {active && <div className="nw-modal-backdrop note-action-overlay" onClick={closeRecord}>

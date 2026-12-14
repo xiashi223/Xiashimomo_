@@ -1,5 +1,6 @@
 "use client";
 
+import { clearImageCalls, imageCallServerResult, IMAGE_CALL_LOG_CHANGED, IMAGE_CALL_STAGE, loadImageCalls, markImageCall } from "@/lib/image-call-log";
 import { useState, useEffect, useMemo, useRef, type CSSProperties } from "react";
 import CSSSchemeBar from "@/components/ui/css-scheme-picker";
 import {
@@ -756,6 +757,10 @@ function FollowUpSettingsEditor({ onBack }: { onBack: () => void }) {
    ══════════════════════════════════════════ */
 function ApiLogViewer({ onBack }: { onBack: () => void }) {
     const [logs, setLogs] = useState<DebugInfo[]>([]);
+    const [imageLogs, setImageLogs] = useState(loadImageCalls);
+    const [logType, setLogType] = useState<"text" | "image">("text");
+    const [imageNotice, setImageNotice] = useState("");
+    const [checkingImage, setCheckingImage] = useState("");
     const [expandedId, setExpandedId] = useState<string | null>(null);
     // 来源过滤：hiddenSources 里记录被取消勾选的来源；空集 = 全部显示。
     // 选择器收进右上角三点按钮打开的底部弹窗，列表区不再占一块
@@ -764,6 +769,9 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
 
     useEffect(() => {
         setLogs([...getApiLogs()].reverse());
+        const refresh = () => setImageLogs(loadImageCalls());
+        window.addEventListener(IMAGE_CALL_LOG_CHANGED, refresh);
+        return () => window.removeEventListener(IMAGE_CALL_LOG_CHANGED, refresh);
     }, []);
 
     // 从日志里提取所有来源（聊天角色名 / 记忆总结·角色名 等标签）
@@ -808,7 +816,7 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
             title="后台记录"
             onBack={onBack}
             className="absolute inset-0 z-[100]"
-            rightAction={logs.length > 0 ? (
+            rightAction={logType === "text" && logs.length > 0 ? (
                 <button
                     type="button"
                     className="page-back-btn"
@@ -821,7 +829,38 @@ function ApiLogViewer({ onBack }: { onBack: () => void }) {
             ) : undefined}
         >
             <div className="page-menu">
-                {logs.length === 0 ? (
+                <div className="menu-group">
+                    <button className="menu-item" type="button" aria-pressed={logType === "text"} onClick={() => setLogType("text")}>文字调用</button>
+                    <button className="menu-item" type="button" aria-pressed={logType === "image"} onClick={() => setLogType("image")}>生图调用</button>
+                </div>
+                {logType === "image" ? <>
+                    {imageNotice && <p className="menu-desc" role="status">{imageNotice}</p>}
+                    {imageLogs.length === 0 && <p className="menu-desc">暂无生图记录</p>}
+                    {imageLogs.map(item => <div key={item.id} className="menu-group">
+                        <div className="menu-item"><div className="menu-label-group">
+                            <strong className="menu-label">{IMAGE_CALL_STAGE[item.stage]}</strong>
+                            <small className="menu-desc">{[formatTime(item.at), item.source, item.model, item.mode].filter(Boolean).join(" · ")}</small>
+                            <small className="menu-desc">请求编号 {item.id}</small>
+                        </div></div>
+                        {item.server && <button className="menu-item" type="button" disabled={!!checkingImage} onClick={() => {
+                            setCheckingImage(item.id); setImageNotice("");
+                            void imageCallServerResult(item.id).then(remote => {
+                                if (remote) {
+                                    if (item.stage !== "saved" && item.stage !== "received") markImageCall(item.id, { stage: remote.stage, recoverable: remote.recoverable });
+                                    setImageNotice(IMAGE_CALL_STAGE[remote.stage]);
+                                } else setImageNotice("服务端暂无可查结果。");
+                            }).catch(() => setImageNotice("查询失败，请稍后重试。")).finally(() => setCheckingImage(""));
+                        }}>{checkingImage === item.id ? "正在处理…" : "查询状态"}</button>}
+                        {(item.server || item.recoverable) && <button className="menu-item" type="button" disabled={!!checkingImage} onClick={() => {
+                            setCheckingImage(item.id); setImageNotice("");
+                            void import("@/lib/image-generation-service").then(mod => mod.downloadImageCallResult(item.id))
+                                .then(() => setImageNotice("已取回原图。"))
+                                .catch(error => setImageNotice(error instanceof Error ? error.message : "原图取回失败。"))
+                                .finally(() => setCheckingImage(""));
+                        }}>取回原图</button>}
+                    </div>)}
+                    {!!imageLogs.length && <button type="button" className="menu-item" onClick={clearImageCalls}>清除生图调用记录</button>}
+                </> : logs.length === 0 ? (
                     <div className="ui-empty">
                         <span className="menu-desc">还没有 API 调用记录</span>
                     </div>
@@ -1034,6 +1073,15 @@ function InlineMomentsSettings({ onBack }: { onBack: () => void }) {
     return (
         <PageShell title="朋友圈互动设置" onBack={onBack} className="absolute inset-0 z-[100]">
             <div className="page-menu profile-settings-menu">
+                <div className="menu-group">
+                    <label className="menu-item"><span className="menu-label">朋友圈生图模式</span>
+                        <select aria-label="朋友圈生图模式" value={config.imageMode}
+                            onChange={event => update({ imageMode: event.target.value === "legacy" ? "legacy" : "scene" })}>
+                            <option value="scene">场景优先（当前）</option><option value="legacy">角色优先（旧版）</option>
+                        </select>
+                    </label>
+                    <div className="menu-item menu-desc">{config.imageMode === "legacy" ? "沿用旧版参考图判断，景物照也可能带出人物。" : "景物和物件优先保持空景，有人出镜时才选用对应人物参考。"}</div>
+                </div>
                 <div className="menu-group">
                     <ProfileSettingsSliderItem
                         icon={Radio}

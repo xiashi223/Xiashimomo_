@@ -29,12 +29,13 @@ import { splitVisibleCallActions } from "@/lib/call-action-text";
 import { storeShownImage } from "@/lib/shown-image";
 
 export function FacingRoom({ character, meeting, settings, portrait, scene, position, scenes, autoAsset, autoProgress, onCompleted,
-  onMeeting, onSettings, onEnd, onSpeechInput, onMap, onScene, onPortraitLayout, onStory,initialDraft,initialPhoto,onDraft,ambience,locationOptions,onLocation,onRetryCg,onParticipantsChange }: {
+  onMeeting, onSettings, onEnd, onSpeechInput, onMap, onScene, onPortraitLayout, onStory,initialDraft,initialPhoto,onDraft,ambience,locationOptions,onLocation,onRetryCg,onCustomCg,onParticipantsChange }: {
   onParticipantsChange?: (meeting:FacingMeeting)=>void;
   ambience?:FacingAmbienceControl;
   locationOptions?:ReturnType<typeof facingLocationCandidates>;
   onLocation?:(location?:{atlasId:string;placeId:string})=>Promise<void>;
   onRetryCg?:()=>void;
+  onCustomCg?:()=>void;
   initialDraft?:string;
   initialPhoto?:File;
   onDraft?:(text:string,photo?:File)=>void;
@@ -443,9 +444,10 @@ export function FacingRoom({ character, meeting, settings, portrait, scene, posi
       <button type="button" className="facing-glass facing-icon" aria-label="返回" onClick={()=>{live.stop();onEnd();}}><ChevronLeft size={22} /></button>
       <div className="facing-room-location">
         <button type="button" className="facing-glass facing-room-scene" title={position.sceneName} aria-label="更换当前场景" disabled={busy||listening} onClick={()=>{live.pause();setScenePicker(v=>!v);}}>{position.sceneName} ▾</button>
-        {settings.autoVisual?.enabled && autoProgress?.message && <small className="facing-glass facing-visual-status" role="status">{autoProgress.message}{onRetryCg&&!autoProgress.message.includes("正在")&&<button type="button" onClick={onRetryCg}>调整并重试CG</button>}</small>}
+        {settings.autoVisual?.enabled && (autoProgress?.message || meeting.failedCg?.message) && <small className="facing-glass facing-visual-status" role="status">{autoProgress?.message || meeting.failedCg?.message}</small>}
       </div>
       <div className="facing-room-actions">
+        {onRetryCg && (meeting.failedCg || (meeting.visual?.replacement && displayedVisual)) && !autoProgress?.message?.includes("正在") && <button type="button" className="facing-glass facing-icon" onClick={onRetryCg}>重新生成</button>}
         {fullConversation && <button type="button" className="facing-glass facing-icon" aria-label="返回场景对话" onClick={() => setFullConversation(false)}>场景</button>}
         {facingParticipantIds(meeting).length===1&&<button type="button" className="facing-glass facing-icon" aria-label="进入剧情" disabled={busy||listening} onClick={()=>{live.pause();setStoryConfirm(true);}}>剧情</button>}
         <button type="button" className="facing-glass facing-icon" aria-label="世界地图" disabled={busy || listening} onClick={()=>{live.stop();onMap();}}><MapIcon size={18} /></button>
@@ -453,7 +455,7 @@ export function FacingRoom({ character, meeting, settings, portrait, scene, posi
           aria-pressed={hidden} onClick={() => { if(!hidden){live.pause();setFullConversation(false);}setHidden(value => !value); followLog.current = true; }}>
           {hidden ? <Eye size={18} /> : <EyeOff size={18} />}
         </button>
-        <button type="button" className="facing-glass facing-icon" aria-label={displayedVisual?"恢复背景与立绘":"显示最近的CG图"} aria-pressed={!!displayedVisual} onClick={()=>{if(!(meeting.visual?.replacement||meeting.lastCg?.replacement)||!autoAsset){setError("当前对话还没有生成 CG 图。");return;}void toggleFacingCg(meeting.id,!displayedVisual).then(onMeeting).catch(e=>setError(String(e)));}}><UsersRound size={19}/></button>
+        <button type="button" className="facing-glass facing-icon" aria-label={displayedVisual?"恢复背景与立绘":"显示最近的CG图"} aria-pressed={!!displayedVisual} onClick={()=>{if(!(meeting.customCg||meeting.visual?.replacement||meeting.lastCg?.replacement)||!autoAsset){setError("当前对话还没有生成 CG 图。");return;}void toggleFacingCg(meeting.id,!displayedVisual).then(onMeeting).catch(e=>setError(String(e)));}}><UsersRound size={19}/></button>
         <button type="button" className="facing-glass facing-icon" aria-label="设置" disabled={busy || listening} onClick={()=>{live.stop();onSettings();}}><Settings2 size={19} /></button>
       </div>
     </header>
@@ -505,6 +507,7 @@ export function FacingRoom({ character, meeting, settings, portrait, scene, posi
         }} />
         {toolsOpen&&<div className="facing-tools-panel facing-glass" role="group" aria-label="对话功能">
           <button type="button" className="facing-small" disabled={busy||manualListening} onClick={()=>{live.pause();speech.stop();setToolsOpen(false);setCastDialog(true);}}><UsersRound size={20}/>增加角色</button>
+          <button type="button" className="facing-small" onClick={()=>{setToolsOpen(false);onCustomCg?.();}}><ImagePlus size={20}/>自定义 CG</button>
           <button type="button" className="facing-small" disabled={busy||listening||live.enabled} onClick={()=>{setVoiceInput(false);photoPicker.current?.click();setToolsOpen(false);}}><ImagePlus size={20}/>添加参考图</button>
         <button type="button" className="facing-small" aria-label={live.enabled ? "结束实时对话" : "开启实时对话"}
           title={live.enabled ? "结束实时对话" : "开启实时对话"} disabled={!live.enabled && (busy || manualListening || storyConfirm || scenePicker || castDialog || !!menuId)}

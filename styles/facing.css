@@ -333,3 +333,7 @@
 .facing-preset-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; align-items: center; }
 .facing-preset-row > :is(input,select) { min-width: 0; width: 100%; }
 .facing-preset-row > .facing-small { width: auto; min-height: 36px; padding: 7px 12px; white-space: nowrap; }
+
+.facing-custom-cg-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.facing-custom-cg-grid button { display: grid; gap: 5px; min-width: 0; white-space: normal; }
+.facing-custom-cg-grid img { width: 100%; aspect-ratio: 3 / 4; object-fit: cover; border-radius: 8px; }

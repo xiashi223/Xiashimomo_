@@ -1,9 +1,11 @@
+import { markImageCall } from "./image-call-log";
 // lib/moments-engine.ts
 // AI generation engine + background service for Moments (朋友圈).
 // Handles: AI posting (scheduled), AI commenting, AI liking, memory integration.
 // Prompts are assembled through the shared assemblePromptPayload() pipeline,
 // ensuring full character settings, world books, long-term memory, and user persona.
 
+import { queueMomentsTask } from "./moments-task-queue";
 import { loadCharacters } from "./character-storage";
 import { loadChatContacts } from "./chat-storage";
 import type { Character } from "./character-types";
@@ -110,8 +112,9 @@ function staggerOverduePosts() {
 }
 
 /** Called by pollPendingReactions every 5s — check if any post is due. */
+let scheduledPostPending = false;
 function pollScheduledPosts() {
-    if (isGenerating) return;
+    if (isGenerating || scheduledPostPending) return;
     const now = Date.now();
     const contacts = loadChatContacts();
     // 用户关掉自动发帖的角色：跳过调度（评论/点赞/手动立即发帖不受此开关影响）
@@ -120,10 +123,10 @@ function pollScheduledPosts() {
         if (disabledIds.has(contact.characterId)) continue;
         const schedule = getOrCreateSchedule(contact.characterId);
         if (schedule.nextPostAfter <= now) {
-            isGenerating = true;
-            triggerAIPost(contact.characterId)
+            scheduledPostPending = true;
+            queueMomentsTask(() => triggerAIPost(contact.characterId))
                 .catch(err => console.error("[Moments] AI post error:", err))
-                .finally(() => { isGenerating = false; });
+                .finally(() => { scheduledPostPending = false; });
             return; // one at a time
         }
     }
@@ -140,7 +143,7 @@ async function processImmediatePostQueue() {
         const id = immediatePostQueue.shift()!;
         isGenerating = true;
         try {
-            await triggerAIPost(id);
+            await queueMomentsTask(() => triggerAIPost(id), true);
         } catch (err) {
             console.error("[Moments] Immediate post error:", err);
         } finally {
@@ -308,7 +311,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
         // Append trigger instruction
         llmMessages.push({
             role: "user",
-            content: "请发一条朋友圈。配图为可选项。如果是景物、食物或物件特写，优先保持无人空景，用[照片:无人空景:描述]，不要为使用参考图而加人物。实际入镜才写[照片:角色出镜:描述]、[照片:用户出镜:描述]或[照片:两人同框:描述]。有路人但没有这两位时用[照片:不使用参考图:描述]。",
+            content: loadMomentsConfig().imageMode === "legacy" ? "请发一条朋友圈。" : "请发一条朋友圈。配图为可选项。如果是景物、食物或物件特写，优先保持无人空景，用[照片:无人空景:描述]，不要为使用参考图而加人物。实际入镜才写[照片:角色出镜:描述]、[照片:用户出镜:描述]或[照片:两人同框:描述]。有路人但没有这两位时用[照片:不使用参考图:描述]。",
             _debugMeta: { marker: "moments_trigger" },
         });
 
@@ -330,7 +333,7 @@ async function triggerAIPost(characterId: string): Promise<void> {
                 .catch(err => console.warn("[Moments] Action dispatch failed:", err));
         }
 
-        const parsed = parseMomentPostResponse(postText, input.userIdentity?.name, character.name);
+        const parsed = parseMomentPostResponse(postText, input.userIdentity?.name, character.name, loadMomentsConfig().imageMode === "legacy");
         if (!parsed) return;
 
         // 内容去重：生图前先判重，命中直接丢弃（防止同一内容经多路径重复入库）
@@ -1148,7 +1151,7 @@ export function onUserComment(postId: string): void {
 
 // ── Response Parser ──
 
-export function parseMomentPostResponse(rawText: string, userName?: string, characterName?: string): {
+export function parseMomentPostResponse(rawText: string, userName?: string, characterName?: string, legacy = false): {
     content: string;
     photoDescription?: string;
     photoUseReferenceImage?: boolean;
@@ -1160,6 +1163,13 @@ export function parseMomentPostResponse(rawText: string, userName?: string, char
     const photo = text.match(/\[照片[:：]\s*(?:(无人空景|角色出镜|用户出镜|两人同框|使用参考图|不使用参考图)\s*[:：]\s*)?([^\]]+)\]/);
     const photoDescription = photo?.[2].trim();
     const mode = photo?.[1];
+    if (legacy && photoDescription) {
+        const content = text.replace(/\[照片[:：]\s*[^\]]*\]/g, "").replace(/\[朋友圈\]|\[\/朋友圈\]/g, "").trim();
+        const photoUseReferenceImage = mode ? ["使用参考图", "角色出镜", "两人同框"].includes(mode)
+            : /自拍|对镜拍|selfie/i.test(photoDescription);
+        return content ? { content, photoDescription, photoUseReferenceImage,
+            photoUseUserReferenceImage: descriptionNeedsUserReference(photoDescription, userName), photoNoPeople: mode === "无人空景" } : null;
+    }
     const photoNoPeople = Boolean(photoDescription && (mode === "无人空景" || isMomentEmptyScene(photoDescription)));
     const legacyCharacterVisible = Boolean(photoDescription && (
         /自拍|对镜拍|\bselfie\b|(?:角色本人|发帖人)(?:正)?(?:出镜|站|坐|露脸)/i.test(photoDescription)
@@ -1239,6 +1249,7 @@ export async function generateMomentPhotoUrl(
     throwIfAborted(signal);
     if (!generated) return undefined;
     const assetId = await saveChatImageToIndexedDB(generated.blob);
+    markImageCall(generated.requestId, { stage: "saved" });
     throwIfAborted(signal);
     return { url: `asset://${assetId}`, prompt: generated.prompt, usedReferenceImage: generated.usedReferenceImage };
 }
@@ -1444,7 +1455,7 @@ function pollPendingReactions() {
     for (const task of tasks) {
         if (task.fireAt > now || firingSet.has(task.id)) continue;
         firingSet.add(task.id);
-        executeReactionTask(task)
+        queueMomentsTask(() => executeReactionTask(task))
             .then(() => removePendingReaction(task.id))       // remove only on success
             .catch(err => console.error("[Moments] Reaction task error, will retry:", err))
             .finally(() => firingSet.delete(task.id));

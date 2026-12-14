@@ -59,6 +59,7 @@ type StorySettingsPageProps = {
   onMergeBranches: (sessionIds: string[], deleteSources: boolean) => void | Promise<void>;
   onUiPrefsChange: (prefs: StoryUiPrefs) => void;
   onSettingsChange: (settings: StoryCharacterSettings) => void;
+  onSettingsPatch?: (patch: Partial<StoryCharacterSettings>) => void;
   onGlobalSettingsChange: (settings: StoryGlobalSettings) => void;
   /** 编辑公用仓库里的方案定义（新增/删除/改名/改内容都在这里落盘）。 */
   onSchemeRepoChange: (repo: StorySchemeRepository) => void;
@@ -535,7 +536,8 @@ export function StorySettingsPage(props: StorySettingsPageProps) {
   const independentStory = selectedSession?.independentStory === true;
 
   const patchSettings = (updates: Partial<StoryCharacterSettings>) => {
-    props.onSettingsChange({ ...normalized, ...updates });
+    if (props.onSettingsPatch) props.onSettingsPatch(updates);
+    else props.onSettingsChange({ ...normalized, ...updates });
   };
 
   const saveCurrentSettingsPreset = () => {

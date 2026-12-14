@@ -1,7 +1,7 @@
 "use client";
 
 import { forwardRef, Fragment, memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
+import { ChatSession, ChatMessage, CHAT_APP_SETTINGS_UPDATED_EVENT, CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT, CHAT_INITIAL_VISIBLE_MESSAGE_COUNT, CHAT_LOAD_MORE_MESSAGE_COUNT, CHAT_REQUEST_REPLY_EVENT, loadChatAppSettings, loadChatMessages, loadChatContacts, loadChatSessions, saveChatSessions, pushChatMessage, updateChatMessage, deleteChatMessage, deleteChatMessagesFrom, deleteChatMessagesByIds, retractChatMessage, editChatMessage, updateMessageMediaData, replaceResponseBatchWithParts, replaceGroupResponseRound, isReadingDiscussMessage, isSystemInstructionMessage, getSystemInstructionDisplayContent, createResponseBatchId, createResponseRoundId, getLatestStateValues, getLatestCharacterStateValues, compareChatMessages, isSessionStreamingEnabled, resolveChatBackgroundImage, resolveChatCharacterAvatar, resolveChatUserAvatar } from "@/lib/chat-storage";
 import { cleanStreamText, splitStreamPreviewSegments, stripLiteralTexts, stripXmlTagBlocks } from "@/lib/stream-preview";
 import type { StateValue } from "@/lib/chat-storage";
 import { parseStateValues, mergeStateValues } from "@/lib/state-value-parser";
@@ -2863,18 +2863,29 @@ export function ChatRoom({ session, onBack, onDeleted, onUserMessageSent, contac
     };
 
     // ── Toast helper ──
-    const clearChatToast = () => {
+    const clearChatToast = useCallback(() => {
         clearTimeout(chatToastTimer.current);
         setChatToast(null);
-    };
+    }, []);
 
-    const showChatToast = (text: string, duration = 2000) => {
-        clearTimeout(chatToastTimer.current);
+    const showChatToast = useCallback((text: string, duration = 2000) => {
+        clearChatToast();
         setChatToast(text);
         if (duration > 0) {
             chatToastTimer.current = setTimeout(() => setChatToast(null), duration);
         }
-    };
+    }, [clearChatToast]);
+
+    useEffect(() => {
+        const onResolved = (event: Event) => {
+            const detail = (event as CustomEvent<{ sessionId: string; accepted: boolean; error?: string }>).detail;
+            if (detail.sessionId !== session.id) return;
+            if (detail.error) showChatToast(detail.error, 3500);
+            else if (detail.accepted) showChatToast("对方已更换头像");
+        };
+        window.addEventListener(CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT, onResolved);
+        return () => window.removeEventListener(CHAT_AVATAR_RECOMMENDATION_RESOLVED_EVENT, onResolved);
+    }, [session.id, showChatToast]);
 
     const showPersistentChatToast = (text: string) => {
         clearTimeout(chatToastTimer.current);

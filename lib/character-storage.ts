@@ -1,6 +1,6 @@
 import type { Character, CanvasBgItem } from "./character-types";
 import { normalizeTimeZone } from "./character-time";
-import { kvGet, kvSet, registerKvMigration } from "./kv-db";
+import { kvGet, kvSet, kvUpdatePersisted, registerKvMigration } from "./kv-db";
 
 /** Thrown when a character card contains fields unsupported by the current schema */
 export const CHAR_BLOCKED_FIELDS = "CHAR_BLOCKED_FIELDS";
@@ -88,6 +88,28 @@ export function saveCharacters(chars: Character[]): void {
   kvSet(STORAGE_KEY, JSON.stringify(chars));
   _charsCache = null;
   window.dispatchEvent(new CustomEvent(CHARACTERS_UPDATED_EVENT));
+}
+
+/** Update the avatar currently selected in the chat app and wait for storage. */
+export async function saveRecommendedChatAvatar(character: Character, avatar: string): Promise<boolean> {
+  let saved = false;
+  await kvUpdatePersisted(STORAGE_KEY, raw => {
+    const characters = JSON.parse(raw ?? "[]") as Character[];
+    const index = characters.findIndex(item => item.id === character.id);
+    if (index < 0) return raw ?? "[]";
+    const current = characters[index];
+    const field = current.chatAvatarEnabled && current.chatAvatar ? "chatAvatar" : "avatar";
+    const previousField = character.chatAvatarEnabled && character.chatAvatar ? "chatAvatar" : "avatar";
+    if (field !== previousField || current[field] !== character[previousField]) return raw ?? "[]";
+    characters[index] = { ...current, [field]: avatar, updatedAt: new Date().toISOString() };
+    saved = true;
+    return JSON.stringify(characters);
+  });
+  if (saved) {
+    _charsCache = null;
+    if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent(CHARACTERS_UPDATED_EVENT));
+  }
+  return saved;
 }
 
 export function loadBackgroundItems(): CanvasBgItem[] {

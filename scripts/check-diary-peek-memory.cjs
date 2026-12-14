@@ -1,4 +1,4 @@
-const { assert, load, tick } = require("./helpers/component-test-env.cjs");
+const { assert, load, tick, React, act, createRoot, props } = require("./helpers/component-test-env.cjs");
 
 async function main() {
     const kv = load("lib/kv-db.ts");
@@ -100,7 +100,28 @@ async function main() {
     assert.ok(diary.hasNoteReactionMemory(legacy));
     await diary.deletePersonalNoteReaction(legacy, null);
     assert.ok(!short.loadManualShortMemories("a").some(entry => entry.id === legacyMemoryId));
-    console.log("PASS diary peek context, persisted actual diary facts, subsequent prompts and linked memory deletion.");
+    await diary.savePersonalNoteReaction({ ...second, id: "date-filter-b", characterId: "b", characterName: "明萱",
+        createdAt: "2025-04-12T12:00:00", text: "日期筛选测试" }, false);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const { PersonalNoteReactionHistory } = load("components/diary/personal-note-actions.tsx");
+    await act(async () => { root.render(React.createElement(PersonalNoteReactionHistory, { identityId: null, onBack() {} })); });
+    assert.ok(container.textContent.includes("安然") && container.textContent.includes("明萱"));
+    await act(async () => { props(container.querySelector("select")).onChange({ target: { value: "b" } }); });
+    assert.equal(container.querySelectorAll(".diary-entry-card").length, 1);
+    assert.match(container.querySelector(".diary-entry-card").textContent, /明萱/);
+    await act(async () => { props(container.querySelector('input[type="date"]')).onChange({ target: { value: "2025-04-13" } }); });
+    assert.match(container.textContent, /没有符合筛选条件/);
+    await act(async () => { props(container.querySelector('input[type="date"]')).onChange({ target: { value: "2025-04-12" } }); });
+    assert.equal(container.querySelectorAll(".note-reaction-date-group").length, 1);
+    assert.match(container.querySelector(".note-reaction-date-group").textContent, /日期筛选测试/);
+    await act(async () => { root.unmount(); });
+
+    const { overlayViewportRect } = load("lib/overlay-viewport.ts");
+    assert.deepEqual(overlayViewportRect({ left: 0, top: 0, right: 380, bottom: 760 }, { width: 380, height: 760 },
+        { left: 0, top: 0, right: 380, bottom: 430 }), { left: 0, top: 0, width: 380, height: 430 });
+    console.log("PASS diary peek memory, role/date filtering and local keyboard viewport geometry.");
 }
 
 main().then(() => process.exit(0)).catch(error => { console.error(error); process.exit(1); });

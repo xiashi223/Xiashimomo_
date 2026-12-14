@@ -29,7 +29,9 @@ import { FacingAssets } from "./facing-assets";
 import { FacingRoom } from "./facing-room";
 import { FacingStage } from "./facing-stage";
 import { ShownImage } from "@/components/ui/shown-image";
-import { storeShownImage } from "@/lib/shown-image";
+import { deleteMediaRef } from "@/lib/media-cache-storage";
+import { setFacingCustomCg } from "@/lib/facing-storage";
+import { getThemeAssetDataUrl } from "@/lib/theme-storage";
 import { useFacingSceneGeneration } from "./use-facing-scene-generation";
 import { useFacingViewportInset } from "./use-facing-viewport-inset";
 
@@ -122,6 +124,7 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
   const startingRef=useRef(false);
   const [error, setError] = useState("");
   const [retryCg,setRetryCg]=useState(false);
+  const [cgPicker,setCgPicker]=useState(false);
   const [savingReference, setSavingReference] = useState(false);
   const [assets, setAssets] = useState(() => character ? loadFacingUsableAssets(character.id) : []);
   const autoVisual = useFacingSceneGeneration(
@@ -247,6 +250,12 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
   }
 
   useEffect(()=>{if(!initialMeetingId)return;const saved=loadFacingMeeting(initialMeetingId);if(saved)openRoom(saved);else setError("原面对面记录已移除，可以从见面记录选择其他对话。");onLaunchConsumed?.();},[initialMeetingId]);
+  const cgSelection = meeting?.customCg ?? meeting?.visual ?? meeting?.lastCg;
+  const retryTurn = meeting?.turns.find(turn => turn.id === meeting.failedCg?.turnId) ?? meeting?.turns.at(-1);
+  const selectedRoleAssets = cgPicker && meeting ? characters.flatMap(item => loadCgAssets(item.id)).filter(asset =>
+    asset.generated && asset.composition === "full" && (asset.userIdentityId == null || asset.userIdentityId === meeting.identityId)
+    && facingParticipantIds(meeting).some(id => asset.characterId === id || asset.participantIds?.includes(id))
+  ).reverse() : [];
   const personalSettings = settingsOwner && <section className="facing-form facing-personal-settings" aria-label={`${settingsOwner.name}的素材与语音`}>
     {editingMulti && <button type="button" className="facing-small" onClick={()=>setSettingsOwnerId(undefined)}><ChevronLeft size={16}/>返回成员列表</button>}
     <h2 className="facing-record-title">{settingsOwner.name}的素材与语音</h2>
@@ -256,20 +265,17 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
       <FacingVoiceBinding key={settingsOwner.id} characterId={settingsOwner.id} />
       <label>未配置立绘时的通用NPC<select aria-label="通用NPC性别" value={preferences.characters[settingsOwner.id]?.fallbackNpcGender??"male"} onChange={event=>void saveFacingSettings(settingsOwner.id,{fallbackNpcGender:event.target.value as "male"|"female"}).then(setPreferences).catch(()=>setError("角色设置保存失败。"))}><option value="male">男性立绘</option><option value="female">女性立绘</option></select></label>
     </div>
-    <h3 className="facing-record-title">自选人物参考图</h3>
-    <p className="facing-auto-help">人物参考图来源选用“自选图片”时，使用该角色上传的图片。</p>
-    <div className="facing-auto-reference">
-      {referenceSettings?.referenceMediaRef && <ShownImage mediaRef={referenceSettings.referenceMediaRef} />}
-      <label>{savingReference ? "保存中…" : "选择参考图"}<input type="file" accept="image/*" disabled={savingReference}
-        onChange={event => {
-          const file=event.currentTarget.files?.[0];event.currentTarget.value="";
-          if(!file)return;
-          const ownerId=settingsOwner.id;
-          setSavingReference(true);setError("");
-          void storeShownImage(file).then(referenceMediaRef=>saveFacingSettings(ownerId,{autoVisual:{referenceMediaRef}})).then(setPreferences)
-            .catch(()=>setError("人物参考图保存失败，请重新选择。")).finally(()=>setSavingReference(false));
-        }}/></label>
-    </div>
+    {referenceSettings?.referenceMediaRef && <div className="facing-auto-reference">
+      <ShownImage mediaRef={referenceSettings.referenceMediaRef} />
+      <button type="button" className="facing-small" disabled={savingReference} onClick={() => {
+        const ref = referenceSettings.referenceMediaRef;
+        if (!ref) return;
+        setSavingReference(true);
+        void saveFacingSettings(settingsOwner.id, { autoVisual: { referenceMediaRef: undefined, referenceSource: "character" } })
+          .then(saved => { setPreferences(saved); return deleteMediaRef(ref); })
+          .catch(() => setError("删除旧参考图失败。")).finally(() => setSavingReference(false));
+      }}>删除旧参考图</button>
+    </div>}
   </section>;
   return <div ref={appRef} className="facing-app" style={{ paddingBottom: pageInset }}>
     <FacingAmbience track={audioPlace?.ambience} location={audioPlace?.name} embedded={page==="room"} onControl={setAmbience}/>
@@ -300,8 +306,8 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
     {page === "room" && character && meeting && <FacingRoom key={meeting.id} character={character} meeting={meeting} settings={current}
       initialDraft={roomDrafts.current.get(meeting.id)?.text} initialPhoto={roomDrafts.current.get(meeting.id)?.photo} onDraft={(text,photo)=>roomDrafts.current.set(meeting.id,{text,photo})}
       portrait={room.portrait} scene={room.backdrop} position={room.position} scenes={groups} onMeeting={setMeeting} onParticipantsChange={()=>{setPreferences(loadFacingSettings());if(character)setAssets(loadFacingUsableAssets(character.id));}} ambience={ambience} locationOptions={facingMeetingLocationCandidates(meeting)} onLocation={goToLocation}
-      autoAsset={(meeting.visual??meeting.lastCg)?loadCgAssets((meeting.visual??meeting.lastCg)?.characterId??meeting.characterId).find(asset => asset.id === (meeting.visual??meeting.lastCg)?.assetId):undefined} autoProgress={autoVisual.progress[meeting.id]}
-      onCompleted={completed => autoVisual.check(completed, character)} onRetryCg={()=>setRetryCg(true)}
+      autoAsset={cgSelection ? loadCgAssets(cgSelection.characterId ?? meeting.characterId).find(asset => asset.id === cgSelection.assetId) : undefined} autoProgress={autoVisual.progress[meeting.id]}
+      onCompleted={completed => autoVisual.check(completed, character)} onRetryCg={()=>setRetryCg(true)} onCustomCg={()=>setCgPicker(true)}
       onMap={() => { setMapOrigin("room"); setPage("map"); }}
       onStory={async()=>{await continueFacingInStory(loadFacingMeeting(meeting.id)??meeting,loadUserIdentities().find(item=>item.id===meeting.identityId)??resolveUserIdentity(character.id,"facing"));window.dispatchEvent(new CustomEvent("open-app",{detail:{appId:"story"}}));}}
       onScene={async id=>{const group=groups.find(item=>facingSceneChoiceId(item)===id);if(group?.mapLocation)await goToLocation(group.mapLocation);else if(group)setMeeting(await changeFacingScene(meeting.id,facingScenePosition(group)));}}
@@ -374,11 +380,7 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
             <p className="facing-auto-help">展示轮数必须小于生图间隔。0 表示仅手动查看；图片显示后开始计数，一次完整对话回复算一轮。</p>
             <label>CG 生图额外要求<textarea key={`cg-prompt:${current.autoVisual?.extraPrompt}`} defaultValue={current.autoVisual?.extraPrompt??""} placeholder="例如：用户第一视角、真实摄影、温馨光线、增强代入感……" onBlur={e=>commitSetting({autoVisual:{extraPrompt:e.target.value}})}/></label>
             <label>人物参考方式<select value={current.autoVisual?.referenceMode ?? "depicted"} onChange={event => commitSetting({autoVisual:{referenceMode:event.target.value as "text"|"depicted"}})}><option value="depicted">按本张画面的出镜角色</option><option value="text">纯文字生图</option></select></label>
-            <label>人物参考图来源<select value={current.autoVisual?.referenceSource ?? "character"}
-              onChange={event => commitSetting({ autoVisual: { referenceSource: event.target.value as "character" | "avatar" | "upload" } })}>
-              <option value="character">角色参考图（没有时用头像）</option><option value="avatar">角色头像</option><option value="upload">自选图片</option>
-            </select></label>
-            {current.autoVisual?.referenceSource === "upload" && <p className="facing-auto-help">{editingMulti?"请到“成员素材与语音”为出镜角色选择各自的参考图。":"请在本页选择该角色的自选人物参考图。"}</p>}
+
           </div>
           <p className="facing-auto-help">普通情绪只切换所选立绘。达到轮次后直接生成一张新的完整画面，使用当前场景背景、人物参考图和本轮描述；不复用旧图。CG 按展示轮数自动恢复，也可用顶部双人按钮手动打开或关闭；换地点时恢复新场景。底下的背景和立绘照常随对话更新。</p>
         </section>
@@ -469,7 +471,28 @@ export function FacingApp({ onClose, initialMeetingId, onLaunchConsumed }: { onC
       {error&&<p className="facing-error" role="alert">{error}</p>}
       <button type="button" className="facing-primary" disabled={starting} onClick={() => void startMeeting()}>{starting?"正在创建…":"开始对话"}</button>
     </FacingSheet>}
-    {retryCg&&meeting&&<FacingSheet title="重试CG" close={()=>setRetryCg(false)}><FacingCgEditor initial={{description:meeting.turns.at(-1)?.visualDescription,depictedCharacterIds:meeting.turns.at(-1)?.depictedCharacterIds,userVisible:meeting.turns.at(-1)?.userVisible,referenceMode:meeting.turns.at(-1)?.visualReferenceMode??current.autoVisual?.referenceMode}} participantIds={facingParticipantIds(meeting)} onCancel={()=>setRetryCg(false)} onGenerate={async draft=>{await autoVisual.retry(meeting.id,draft);setRetryCg(false);}}/></FacingSheet>}
+    {cgPicker && meeting && <FacingSheet title="自定义 CG" close={() => setCgPicker(false)}>
+      <p className="facing-auto-help">显示所选成品，直到下一张 CG 生成成功。</p>
+      {selectedRoleAssets.length ? <div className="facing-custom-cg-grid">{selectedRoleAssets.map(asset =>
+        <CustomCgOption key={asset.id} asset={asset} onPick={() => {
+          void setFacingCustomCg(meeting.id, asset).then(saved => { setMeeting(saved); setCgPicker(false); })
+            .catch(error => setError(String(error)));
+        }} />)}</div> : <p>该角色还没有 CG 成品。</p>}
+    </FacingSheet>}
+    {retryCg&&meeting&&<FacingSheet title="重新生成 CG" close={()=>setRetryCg(false)}><FacingCgEditor initial={{description:retryTurn?.visualDescription,depictedCharacterIds:retryTurn?.depictedCharacterIds,userVisible:retryTurn?.userVisible,referenceMode:retryTurn?.visualReferenceMode??current.autoVisual?.referenceMode}} participantIds={facingParticipantIds(meeting)} onCancel={()=>setRetryCg(false)} onGenerate={async draft=>{await autoVisual.retry(meeting.id,draft);setRetryCg(false);}}/></FacingSheet>}
     {error && <p className="facing-global-error" role="alert">{error}</p>}
   </div>;
+}
+
+
+function CustomCgOption({ asset, onPick }: { asset: FacingAsset; onPick: () => void }) {
+  const [image, setImage] = useState<string>();
+  useEffect(() => {
+    let live = true;
+    void getThemeAssetDataUrl(asset.mediaId).then(value => { if (live) setImage(value ?? undefined); }).catch(() => {});
+    return () => { live = false; };
+  }, [asset.mediaId]);
+  return <button className="facing-small" type="button" onClick={onPick}>
+    {image && <img src={image} alt="" loading="lazy" />}<span>{asset.name}</span>
+  </button>;
 }

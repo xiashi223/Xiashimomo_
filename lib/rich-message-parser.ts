@@ -723,8 +723,8 @@ export function parseAIResponse(rawText: string, previousState: StateValue[]): P
         .trim();
     // 模型只返回控制标记时也保留一条自然可见的答复；否则没有消息落库，
     // 共享消息层便无法执行这次头像选择。
-    if (!actionCleaned && acceptedAvatarRecommendation) actionCleaned = "我换上了你推荐的头像。";
     if (!actionCleaned && declinedAvatarRecommendation) actionCleaned = "我想继续使用现在的头像。";
+    if (!actionCleaned && acceptedAvatarRecommendation) actionCleaned = "好，我就用你推荐的这张。";
     if (!actionCleaned && characterRemarkForUser) actionCleaned = `以后我给你的备注就是“${characterRemarkForUser}”。`;
 
     // 2. Extract display-only status panel, then inner monologue

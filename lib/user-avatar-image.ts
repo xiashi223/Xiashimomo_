@@ -1,5 +1,5 @@
 /** 将相册图片压缩为适合本地用户头像保存的 data URL。 */
-export function fileToUserAvatarDataUrl(file: File, maxSize = 640, quality = 0.86): Promise<string> {
+export function fileToUserAvatarDataUrl(file: Blob, maxSize = 640, quality = 0.86): Promise<string> {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onerror = () => reject(new Error("无法读取图片"));

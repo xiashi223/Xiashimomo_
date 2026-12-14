@@ -346,6 +346,7 @@ const MOMENTS_CONFIG_KEY = "ai_phone_moments_config_v1";
 registerKvMigration(MOMENTS_CONFIG_KEY);
 
 export type MomentsInteractionConfig = {
+    imageMode: "scene" | "legacy";
     postIntervalMinHours: number;   // 发帖间隔最小（小时）
     postIntervalMaxHours: number;   // 发帖间隔最大（小时）
     firstCommentDelaySec: number;   // 首条评论延迟（秒）
@@ -362,6 +363,7 @@ export type MomentsInteractionConfig = {
 };
 
 export const DEFAULT_MOMENTS_CONFIG: MomentsInteractionConfig = {
+    imageMode: "scene",
     postIntervalMinHours: 24,
     postIntervalMaxHours: 48,
     firstCommentDelaySec: 120,

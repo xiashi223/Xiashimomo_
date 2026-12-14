@@ -1,3 +1,5 @@
+import { markImageCall } from "./image-call-log";
+import { loadMomentsConfig } from "./moments-storage";
 import { saveChatImageToIndexedDB } from "./chat-asset-storage";
 import { syncChatGeneratedImagePromptText, updateChatMessage, type ChatMessage } from "./chat-storage";
 import { generatedImageFilename, generateImageFromConfiguredApi } from "./image-generation-service";
@@ -152,7 +154,7 @@ export async function retryMomentGeneratedPhoto(
     const description = (nextDescription ?? post.photoDescription)?.trim();
     if (!description) throw new Error("缺少图片描述，无法重新生成");
 
-    const emptyScene = (noPeople ?? post.photoNoPeople ?? false) || isMomentEmptyScene(description);
+    const emptyScene = (noPeople ?? post.photoNoPeople ?? false) || (loadMomentsConfig().imageMode !== "legacy" && isMomentEmptyScene(description));
     const effectiveUseReference = !emptyScene && (useReferenceImage ?? post.photoUseReferenceImage === true);
     const effectiveUseUserReference = !emptyScene && (useUserReferenceImage ?? post.photoUseUserReferenceImage === true);
 
@@ -171,11 +173,12 @@ export async function retryMomentGeneratedPhoto(
         const generated = await generateMomentPhoto(description, {
             characterId: post.authorType === "character" ? post.authorId : undefined,
             identityId: post.userIdentityId,
-            characterReference: effectiveUseReference, userReference: effectiveUseUserReference, noPeople: emptyScene,
+            characterReference: effectiveUseReference, userReference: effectiveUseUserReference, noPeople: emptyScene, priority: true,
         });
         if (!generated) throw new Error("生图配置未启用或不完整");
 
         const assetId = await saveChatImageToIndexedDB(generated.blob);
+        markImageCall(generated.requestId, { stage: "saved" });
         const updated = updateMomentPost(post.id, {
             photoUrl: `asset://${assetId}`,
             photoDescription: description,

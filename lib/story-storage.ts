@@ -461,6 +461,7 @@ export type StoryGroup = {
 };
 
 export type StorySession = {
+  storyDate?: string;
   facingSourceKey?: string;
   sourceFacingMeetingId?: string;
   facingIdentity?: import("@/components/settings/user-identity").UserIdentity | null;
@@ -539,6 +540,7 @@ export type StoryMessage = {
   regexSignature?: string;
   parserVersion?: number;
   createdAt: string;
+  eventDate?: string;
 };
 
 export type StoryIllustrationDetails = {
@@ -855,6 +857,7 @@ export function loadStoryMessages(sessionId: string): StoryMessage[] {
 }
 
 export type CreateStorySessionOptions = {
+  storyDate?: string;
   ownerType?: StoryOwnerType;
   ownerId?: string;
   participantIds?: string[];
@@ -912,6 +915,7 @@ export function createOrGetStorySession(characterId: string, options: CreateStor
       ? Array.from(new Set((options.participantIds || [characterId]).filter(Boolean)))
       : [characterId],
     branchId,
+    storyDate: options.storyDate,
     branchName: options.branchName?.trim() || (branchId === "main" ? "主线剧情" : `分线剧情 ${ownerSessions.length}`),
     branchOrder: branchId === "main" ? 0 : options.branchOrder ?? Math.max(0, ...ownerSessions.map((item) => item.branchOrder ?? 0)) + 1,
     inheritRecentMemory: branchId === "main" ? true : Boolean(options.inheritRecentMemory),
@@ -1019,7 +1023,7 @@ export async function mergeStoryBranchesIntoMain(ownerType: StoryOwnerType, owne
   const touched = [main, ...eligible];
   const snapshot = new Map(touched.map(session => [session.id, loadStoryMessages(session.id)]));
   const copied = eligible.flatMap(session => pendingBranchMessages(session, main).map(message => ({ ...message,
-    id: generateId("story_merge"), sessionId: main.id, mergeOrigin: { sessionId: session.id, messageId: message.id } })));
+    id: generateId("story_merge"), sessionId: main.id, eventDate: message.eventDate ?? session.storyDate, mergeOrigin: { sessionId: session.id, messageId: message.id } })));
   const mergedAt = new Date().toISOString();
   const nextMain = { ...main, updatedAt: mergedAt, completedRounds: [...snapshot.get(main.id)!, ...copied].filter(message => message.role === "assistant").length };
   const nextSources = eligible.map(session => ({ ...session, mergedIntoMainAt: mergedAt, mergedIntoMainSessionId: main.id,
@@ -1293,11 +1297,11 @@ function stripStoryScanExcludedContent(text: string, excludedTags?: string): str
 
 export function loadStoryProjectionEntries(
   characterId: string,
-  options?: { afterTimestamp?: string; userName?: string; charName?: string; includeUnmemorized?: boolean }
+  options?: { afterTimestamp?: string; userName?: string; charName?: string; includeUnmemorized?: boolean; includeUnsummarized?: boolean; excludeSessionId?: string; beforeStoryDate?: string }
 ): StoryProjectionEntry[] {
   const sessions = _sessionsCache.filter((item) => {
     const participants = item.participantIds?.length ? item.participantIds : [item.characterId];
-    if (!participants.includes(characterId)) return false;
+    if (!participants.includes(characterId) || item.id === options?.excludeSessionId) return false;
     if (options?.includeUnmemorized) return true;
     if ((item.branchId || "main") === "main") return true;
     if (item.independentStory) return Boolean(item.includedInMemoryAt);
@@ -1317,21 +1321,29 @@ export function loadStoryProjectionEntries(
 
   for (let i = 0; i < messages.length; i++) {
     const current = messages[i];
-    if (current.role !== "assistant") continue;
+    if (current.role !== "assistant" || (options?.excludeSessionId && current.mergeOrigin?.sessionId === options.excludeSessionId)) continue;
     if (copiedOrigins.has(JSON.stringify([current.sessionId, current.id]))) continue;
     const legacyBefore = legacyWatermarks.get(current.sessionId);
     if (legacyBefore && current.createdAt <= legacyBefore) continue;
     if (options?.afterTimestamp && current.createdAt <= options.afterTimestamp) continue;
 
-    if (!current.storySummary && !options?.includeUnmemorized) continue;
+    if (!current.storySummary && !options?.includeUnmemorized && !options?.includeUnsummarized) continue;
     const sourceText = current.storySummary || current.rawContent;
-    const summaryText = compactProjectionText(options?.includeUnmemorized ? stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags) : sourceText, options?.includeUnmemorized ? 100000 : 500);
+    const summaryText = compactProjectionText(options?.includeUnmemorized || options?.includeUnsummarized ? stripStoryScanExcludedContent(sourceText, sessionById.get(current.sessionId)?.contextExcludedTags) : sourceText, options?.includeUnmemorized ? 100000 : 500);
     if (!summaryText) continue;
 
-    const ts = formatChatTimestamp(current.createdAt);
+    const dateInStory = current.eventDate ?? sessionById.get(current.sessionId)?.storyDate;
+    const recorded = new Date(current.createdAt);
+    const inStory = dateInStory ? new Date(dateInStory + "T12:00:00") : recorded;
+    if (dateInStory) inStory.setHours(recorded.getHours(), recorded.getMinutes(), recorded.getSeconds(), recorded.getMilliseconds());
+    const timestamp = Number.isFinite(+inStory) ? inStory.toISOString() : current.createdAt;
+    if (options?.beforeStoryDate && (
+      dateInStory ?? [recorded.getFullYear(), String(recorded.getMonth() + 1).padStart(2, "0"), String(recorded.getDate()).padStart(2, "0")].join("-")
+    ) > options.beforeStoryDate) continue;
+    const ts = formatChatTimestamp(timestamp);
     projections.push({
       id: `story_projection_${current.id}`,
-      timestamp: current.createdAt,
+      timestamp,
       content: `[事件 ${ts}] ${options?.includeUnmemorized ? `【${sessionLabels.get(current.sessionId) || "剧情"}】` : ""}${summaryText}`,
       ...(options?.includeUnmemorized ? { sourceLabel: sessionLabels.get(current.sessionId) } : {}),
     });

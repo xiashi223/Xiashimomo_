@@ -1,3 +1,4 @@
+import { recallCalendar } from "./memory-calendar";
 import { isNativeMemorySourceDeleted } from "./memory-source-deletions";
 import { loadNoteReactionMemoryEntries, noteReactionMemoryId } from "./personal-note-reaction-storage";
 import { facingEffectiveSettings, facingTurnText, loadFacingMeetings, loadFacingSettings } from "./facing-storage";
@@ -184,6 +185,9 @@ function* assembleNativeTimeline(
         chatAccountId?: string | null;
         excludeChatSessionId?: string;
         excludeFacingMeetingId?: string;
+        excludeStorySessionId?: string;
+        beforeStoryDate?: string;
+        includeUnsummarizedStory?: boolean;
         includeDeleted?: boolean;
         signal?: AbortSignal;
         timeAware?: boolean;
@@ -576,6 +580,9 @@ function* assembleNativeTimeline(
         afterTimestamp: options?.afterTimestamp,
         userName,
         charName,
+        excludeSessionId: options?.excludeStorySessionId,
+        beforeStoryDate: options?.beforeStoryDate,
+        includeUnsummarized: options?.includeUnsummarizedStory,
     });
     for (const storyEntry of storyEntries) {
         if (++processedMessages % 100 === 0) yield;
@@ -1051,6 +1058,7 @@ export function prepareShortTermContext(
         /** 只读取该时间之后的跨应用最近事件；剧情分线用它隔离创建前的短期记忆。 */
         afterTimestamp?: string;
         timeAware?: boolean;
+        calendarIdentityId?: string | null;
         promptTimestampOptions?: PromptTimestampOptions;
     },
 ): {
@@ -1094,17 +1102,10 @@ export function prepareShortTermContext(
         raw.push({ tag: "recent_moments", order: FEATURE_ORDER.moments, entries: momentsEntries });
     }
 
-    if (appId !== "story" || timeline.some(entry => entry.sourceApp === "story" && entry.memorySupplement)) {
-        const storyEntries = timeline.filter(e =>
-            e.sourceApp === "story"
-            && (appId !== "story" || e.memorySupplement)
-            && e.sourceDetail !== "black_market_theater"
-            && !isChatOfflineEntry(e)
-        );
-        if (storyEntries.length > 0) {
-            raw.push({ tag: "recent_events", order: FEATURE_ORDER.story, entries: storyEntries });
-        }
-    }
+    const storyEntries = timeline.filter(e =>
+        e.sourceApp === "story" && e.sourceDetail !== "black_market_theater" && !isChatOfflineEntry(e)
+    );
+    if (storyEntries.length) raw.push({ tag: "recent_events", order: FEATURE_ORDER.story, entries: storyEntries });
 
     const theaterEntries = timeline.filter(e => e.sourceApp === "story" && e.sourceDetail === "black_market_theater");
     if (theaterEntries.length > 0) {
@@ -1304,6 +1305,24 @@ export function prepareShortTermContext(
             timestamp: item.timestamp,
             historyIndex,
         });
+    }
+
+    if (appId === "chat" || appId === "story" || appId === "facing") {
+        const input = [...history].reverse().find(message => message.role === "user")?.content || "";
+        const sentIds = new Set([...truncatedHistory.map(message => message.id),
+            ...timeline.filter(entry => survivingEntryIds.has(getNativeTimelineEntryKey(entry))).map(entry => entry.id)]);
+        const chatDays: NativeTimelineEntry[] = appId === "chat" ? history.filter(message => message.role === "user")
+            .map(message => ({ id: message.id, timestamp: message.createdAt, content: "", authorType: "user", sourceApp: "chat", sourceDetail: "direct" })) : [];
+        const calendarTimeline = appId !== "chat" ? timeline : timeline.filter(entry => entry.sourceApp !== "chat" || entry.sourceDetail !== "direct" || (entry.chatAccountId ?? null) === (options?.chatAccountId ?? null));
+        const calendar = recallCalendar({
+            characterId,
+            identityId: options?.calendarIdentityId === undefined
+                ? resolveUserIdentity(characterId, appId)?.id : options.calendarIdentityId,
+        }, [...calendarTimeline, ...chatDays], input, sentIds, options?.afterTimestamp, appId);
+        if (calendar) {
+            recentBlocks.push({ tag: "memory_calendar", content: calendar });
+            unifiedRecentItems.push({ kind: "event", sourceApp: appId, sourceTag: "memory_calendar", timestamp: new Date().toISOString(), text: calendar });
+        }
     }
 
     return { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems };

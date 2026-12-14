@@ -1,5 +1,6 @@
 "use client";
 
+import { useOverlayViewport } from "@/components/use-overlay-viewport";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { BookOpenText, ChevronLeft, Eye, Plus, Send, StickyNote, Trash2, X } from "lucide-react";
 import { ConfirmDialog } from "@/components/ui/modal";
@@ -177,6 +178,7 @@ export function PersonalNotesPage({ kind, identityId, onBack, onNotice }: {
   const closeButton = useRef<HTMLButtonElement>(null);
   const returnFocus = useRef<HTMLElement | null>(null);
   const editorOpen = Boolean(draft);
+  const editorViewport = useOverlayViewport(overlay, editorOpen, true);
 
   useEffect(() => {
     try {
@@ -204,25 +206,7 @@ export function PersonalNotesPage({ kind, identityId, onBack, onNotice }: {
       return;
     }
     closeButton.current?.focus({ preventScroll: true });
-    const node = overlay.current;
-    const viewport = window.visualViewport;
-    const shell = node?.parentElement;
-    if (!node || !viewport || !shell) return;
-    const fitViewport = () => {
-      const rect = shell.getBoundingClientRect();
-      const scale = rect.height / (shell.offsetHeight || 1) || 1;
-      const top = Math.max(0, (viewport.offsetTop - rect.top) / scale);
-      const bottom = Math.max(0, (rect.bottom - viewport.offsetTop - viewport.height) / scale);
-      node.style.top = `${top}px`;
-      node.style.bottom = `${bottom}px`;
-    };
-    fitViewport();
-    viewport.addEventListener("resize", fitViewport);
-    viewport.addEventListener("scroll", fitViewport);
-    return () => {
-      viewport.removeEventListener("resize", fitViewport);
-      viewport.removeEventListener("scroll", fitViewport);
-    };
+
   }, [editorOpen]);
 
   const existing = notes.find(note => note.id === draft?.id);
@@ -319,7 +303,7 @@ export function PersonalNotesPage({ kind, identityId, onBack, onNotice }: {
         )}
       </main>
 
-      {draft && <div ref={overlay} className="nw-modal-backdrop personal-note-overlay" onClick={back}>
+      {draft && <div ref={overlay} data-local-keyboard-viewport className="nw-modal-backdrop personal-note-overlay" style={editorViewport} onClick={back}>
         <form className="diary-entry-detail-paper personal-note-editor" role="dialog" aria-modal="true" aria-label={`${existing ? "编辑" : "新建"}${itemName}`}
           onClick={event => event.stopPropagation()} onSubmit={save} inert={Boolean(confirm || action)}
           onKeyDown={event => {

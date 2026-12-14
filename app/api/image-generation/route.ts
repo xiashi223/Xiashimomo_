@@ -1,3 +1,4 @@
+import { readImageCallStatus, validImageRequestId, writeImageCallStatus } from "@/lib/server/image-call-status";
 import { NextRequest, NextResponse } from "next/server";
 import { ProxyAgent, type Dispatcher } from "undici";
 import JSZip from "jszip";
@@ -333,6 +334,17 @@ async function runImageGeneration(input: ImageGenerationRequest, returnImageUrl:
 
 const IMAGE_STREAM_RESULT_MARKER = "@@RESULT@@";
 
+export async function GET(req: NextRequest) {
+  const id = req.nextUrl.searchParams.get("request");
+  const entry = validImageRequestId(id) ? readImageCallStatus(id) : undefined;
+  if (!entry) return NextResponse.json({ stage: "unknown" }, { status: 404 });
+  const result = req.nextUrl.searchParams.get("result") === "1";
+  return NextResponse.json({
+    stage: entry.stage, recoverable: Boolean(entry.b64 || entry.imageUrl),
+    ...(result ? { b64: entry.b64, mimeType: entry.mimeType, imageUrl: entry.imageUrl } : {}),
+  }, { headers: { "Cache-Control": "private, no-store" } });
+}
+
 export async function POST(req: NextRequest) {
   let input: ImageGenerationRequest;
   try {
@@ -343,6 +355,22 @@ export async function POST(req: NextRequest) {
 
   const returnImageUrl = req.headers.get("x-image-result-url") === "1";
 
+  const requestId = req.headers.get("x-image-request-id");
+  const launch = async () => {
+    if (validImageRequestId(requestId) && !readImageCallStatus(requestId)) writeImageCallStatus(requestId, { stage: "submitted" });
+    const result = await runImageGeneration(input, returnImageUrl);
+    if (validImageRequestId(requestId)) {
+      const { body, status } = result;
+      const imageUrl = typeof body.imageUrl === "string" ? body.imageUrl : undefined;
+      const b64 = typeof body.b64 === "string" ? body.b64 : undefined;
+      const mimeType = typeof body.mimeType === "string" ? body.mimeType : undefined;
+      writeImageCallStatus(requestId, {
+        stage: imageUrl || b64 ? "generated" : status === 504 ? "unknown" : "failed",
+        imageUrl, b64, mimeType,
+      });
+    }
+    return result;
+  };
   // 心跳流式模式:立刻开始返回响应并周期性发送心跳字节,把真正的结果附在流末尾。
   // 这样托管平台(Netlify 等)按"流式响应"计时,不会因为上游生图慢(30~120s)
   // 而在缓冲模式的 10~26s 上限处直接 504。旧客户端不带该头时行为不变。
@@ -356,7 +384,7 @@ export async function POST(req: NextRequest) {
             try { controller.enqueue(encoder.encode(" ")); } catch { /* 流已关闭 */ }
           }
         }, 3000);
-        runImageGeneration(input, returnImageUrl)
+        launch()
           .then(({ status, body }) => {
             controller.enqueue(encoder.encode("\n" + IMAGE_STREAM_RESULT_MARKER + JSON.stringify({ httpStatus: status, ...body })));
           })
@@ -383,6 +411,6 @@ export async function POST(req: NextRequest) {
     });
   }
 
-  const { status, body } = await runImageGeneration(input, returnImageUrl);
+  const { status, body } = await launch();
   return NextResponse.json(body, { status });
 }

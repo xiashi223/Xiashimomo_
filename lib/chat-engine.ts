@@ -1,5 +1,6 @@
 // lib/chat-engine.ts
 
+import { applyCalendarReply, calendarDate, calendarStream, calendarWritePrompt, loadMemoryCalendar, splitCalendarReply } from "./memory-calendar";
 import { createSseJsonParser } from "./sse-json";
 import { maybeAppendShortcutCapability } from "./offline-shortcut-capability";
 import { loadCharacters } from "./character-storage";
@@ -78,7 +79,7 @@ import { loadAllTracks } from "./music-storage";
 import { getActiveAppTags } from "./content-tag-utils";
 import { isNeteaseConfigured, getUserPlaylists, getPlaylistTracks, checkLoginStatus, loadMusicApiConfig } from "./music-service";
 import { buildCalendarScheduleMarker, getCurrentCalendarScheduleForPrompt } from "./calendar-storage";
-import { getWeekStartIso } from "./calendar-utils";
+import { formatIsoDate, getWeekStartIso } from "./calendar-utils";
 import { buildCharacterTimeContext } from "./character-time";
 import { getPromptTimestampOptionsForTimeContext } from "./prompt-time";
 import { kvGet, kvSet, registerKvMigration } from "./kv-db";
@@ -1959,6 +1960,7 @@ export async function buildChatPromptMessages(
     });
     const { recentBlocks, truncatedHistory, wbActivationContext, unifiedRecentItems } = prepareShortTermContext(character.id, resolvedAppId, {
         timeline,
+        calendarIdentityId: userIdentity?.id ?? null,
         history: historyForPrompt,
         includeDirectChatEntries: isOfflineMode,
         includeNativeToolHistory: usesNativeActions,
@@ -2062,8 +2064,8 @@ export async function buildChatPromptMessages(
             chineseThinking.length,
         ) });
     }
-    const avatarChangeIntent = !session.isGroup
-        ? findUserAvatarChangeIntent(historyForPrompt, session.id, character.id)
+    const avatarChangeIntent = !session.isGroup && !session.isBlacklisted && !isOfflineMode && resolvedAppId === "chat" && !promptProfile
+        ? findUserAvatarChangeIntent(history, session.id, character.id)
         : null;
     // 当前状态用一条直白提示兜底；具体拉黑/解除事件已写入私聊短期记忆。
     if (!session.isGroup && session.isBlacklisted) {
@@ -2095,11 +2097,11 @@ export async function buildChatPromptMessages(
         llmMessages.push({
             role: "system",
             content: [
-                "用户在本轮发送了图片，并表达或暗示希望你把它换成自己的头像。",
+                "用户发送过一张可用的图片，并表达或暗示希望你把它换成自己的头像。",
                 "请结合你的人设与关系自主决定是否更换，不要机械接受。",
                 "如果愿意采用，必须在本次自然回复的末尾输出且只输出一次控制标记：[接受头像推荐]。",
                 "如果不愿采用，必须在回复末尾输出：[拒绝头像推荐]。",
-                "控制标记不会展示给用户；不要解释标记，也不要把它写进代码块。",
+                "控制标记不会展示给用户；不要解释标记，也不要把它写进代码块。用自然语言表达选择，头像由应用保存。",
             ].join("\n"),
         });
     }
@@ -2283,9 +2285,11 @@ async function generateNativeChatCompletion(
         callbacks?: ChatCompletionCallbacks;
         bailoutRef: ReplyBailoutRef;
         coverRequest?: CoverRequest;
+        processCalendar: (raw: string) => string;
+        calendarPrompt: boolean;
     },
 ): Promise<ChatCompletionResult> {
-    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef, coverRequest } = params;
+    const { session, llmMessages, character, config, preset, regexes, userIdentity, options, callbacks, bailoutRef, coverRequest, processCalendar, calendarPrompt } = params;
     const enabledTools = getEnabledTools(options?.appId ?? "chat");
     const requestAppTags = mergeAppTags(options?.appTags, options?.promptProfile?.appTags, options?.appId ?? "chat");
     const persistedSession = loadChatSessions().find(item => item.id === session.id);
@@ -2328,7 +2332,7 @@ async function generateNativeChatCompletion(
                         signal: options?.signal,
                     },
                     {
-                        onDelta: (text) => callbacks?.onStreamDelta?.(text),
+                        onDelta: calendarPrompt ? calendarStream(text => callbacks?.onStreamDelta?.(text)) : callbacks?.onStreamDelta,
                         // 流式下 onReasoningDelta 收到的是单段增量：本地累积后再喂 onReasoning，
                         // 保证下游拿到的是完整思维链（与整段请求的 onReasoning 语义一致）。
                         // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
@@ -2365,7 +2369,7 @@ async function generateNativeChatCompletion(
         throwIfAborted(options?.signal);
 
         // 线上思维链标签解析：开启时从正文提取 <tag> 思维链（覆盖原生），并剥离标签后再做后续解析
-        let displayContent = result.content;
+        let displayContent = processCalendar(result.content);
         if (onlineThinkingEnabled) {
             const tagThinking = extractThinkingTag(displayContent, onlineThinkingTag);
             if (tagThinking) callbacks?.onReasoning?.(tagThinking);
@@ -2740,6 +2744,19 @@ async function generateChatCompletionCore(
         }).catch(() => undefined);
     }
 
+    const calendarInput = [...history].reverse().find(message => message.role === "user" && message.sessionId === session.id);
+    const calendarScope = { characterId: character.id, identityId: userIdentity?.id };
+    const calendarDay = calendarDate(calendarInput?.createdAt ?? "", formatIsoDate(new Date()));
+    const calendarPrompt = !session.isGroup && (options?.appId ?? "chat") === "chat" && !requestAppTags?.includes("offline")
+        ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "chat", calendarInput?.content ?? "", calendarDay) : "";
+    if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt });
+    const processCalendar = (raw: string) => {
+        const reply = splitCalendarReply(raw);
+        if (calendarPrompt && calendarInput && reply.actions.length) {
+            void applyCalendarReply(calendarScope, "chat", calendarInput.id, calendarInput.content, calendarDay, reply.actions).catch(console.warn);
+        }
+        return reply.text;
+    };
     if (toolsEnabled && nativeToolProtocolForConfig(config) && getEnabledTools(options?.appId ?? "chat").length > 0) {
         return generateNativeChatCompletion({
             session,
@@ -2753,6 +2770,8 @@ async function generateChatCompletionCore(
             callbacks,
             bailoutRef,
             coverRequest,
+            processCalendar,
+            calendarPrompt: Boolean(calendarPrompt),
         });
     }
 
@@ -2782,7 +2801,7 @@ async function generateChatCompletionCore(
                     debugSessionId: session.id,
                     signal: options?.signal,
                 }, {
-                    onDelta: (text) => callbacks?.onStreamDelta?.(text),
+                    onDelta: calendarPrompt ? calendarStream(text => callbacks?.onStreamDelta?.(text)) : callbacks?.onStreamDelta,
                     // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）
                     // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
                     onReasoningDelta: onlineThinking.enabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
@@ -2821,7 +2840,7 @@ async function generateChatCompletionCore(
             filteredOutput = stripOnlineThinkingTag(filteredOutput, onlineThinking.tag);
         }
         // 剔除预设配置的文本片段（<思考结束> 等残留标签），不进入消息/提示词
-        filteredOutput = stripPresetTexts(filteredOutput, preset);
+        filteredOutput = stripPresetTexts(processCalendar(filteredOutput), preset);
 
         // Parse actions (朋友圈 etc) — strip from display text but keep tool tags
         const { cleanText: afterActionStrip, actions } = parseActionTags(filteredOutput);
@@ -3011,7 +3030,7 @@ async function generateChatCompletionCore(
                             debugSessionId: session.id,
                             signal: options?.signal,
                         }, {
-                            onDelta: (text) => callbacks?.onStreamDelta?.(text),
+                            onDelta: calendarPrompt ? calendarStream(text => callbacks?.onStreamDelta?.(text)) : callbacks?.onStreamDelta,
                             // 流式下 onReasoningDelta 是单段增量：累积后再喂 onReasoning（保持整段请求语义）。
                             // 预设开启「线上标签解析」时不透传原生思维链（改由下方标签提取）
                             onReasoningDelta: onlineThinking.enabled ? undefined : (text) => { streamReasoning += text; callbacks?.onReasoning?.(streamReasoning); },
@@ -3035,7 +3054,7 @@ async function generateChatCompletionCore(
                         finalOutput = stripOnlineThinkingTag(finalOutput, onlineThinking.tag);
                     }
                     // 剔除预设配置的文本片段（<思考结束> 等残留标签）
-                    finalOutput = stripPresetTexts(finalOutput, preset);
+                    finalOutput = stripPresetTexts(processCalendar(finalOutput), preset);
                     coverChange = resolveCoverChange(coverRequest, finalOutput);
                     const visibleText = stripCoverActions(finalOutput);
                     await callbacks?.onTextPart?.(visibleText);

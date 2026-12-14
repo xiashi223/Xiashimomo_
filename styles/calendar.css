@@ -1547,3 +1547,35 @@
   line-height: 13px;
 }
 .calendar-china-badge[data-work] { color: #435067; background: #e9eef7; }
+
+.memory-calendar { padding: 4px 0 120px; }
+.memory-calendar-bar { display: flex; gap: 8px; align-items: center; justify-content: space-between; margin: 8px 0; }
+.memory-calendar button, .memory-calendar :is(select, input:not([type="checkbox"]), textarea) {
+  color: inherit; background: color-mix(in srgb, currentColor 5%, transparent); border: 1px solid color-mix(in srgb, currentColor 12%, transparent);
+  border-radius: 10px; padding: 6px; min-width: 0;
+}
+.memory-calendar button[aria-pressed="true"], .memory-calendar-cell[data-selected="true"] {
+  background: color-mix(in srgb, var(--c-primary, #4c826f) 20%, transparent);
+}
+.memory-calendar-switch { display: flex; gap: 4px; }
+.memory-calendar-grid { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 3px; font-size: 13px; }
+.memory-calendar-weekday { text-align: center; opacity: .65; }
+.memory-calendar-cell { min-width: 0; min-height: 43px; text-align: center; border-radius: 8px; }
+.memory-calendar-cell[data-out="true"] { opacity: .48; }
+.memory-calendar-cell > button { width: 100%; min-height: 32px; border: 0; background: transparent; }
+.memory-calendar-grid[data-view="week"] .memory-calendar-cell { min-height: 106px; }
+.memory-calendar-dots { display: flex; align-items: center; justify-content: center; gap: 2px; height: 12px; }
+.memory-calendar-dots i { display: inline-block; width: 5px; height: 5px; border-radius: 50%; background: #4977ba; }
+.memory-calendar-dots i[data-kind="past"] { background: #428467; }
+.memory-calendar-dots i[data-kind="period"] { background: #bf6471; }
+.memory-calendar-dots i[data-kind="predicted_period"] { border: 1px dashed #bf6471; background: transparent; }
+.memory-calendar-dots small { font-size: 9px; }
+.memory-calendar-cell button[data-planned="true"] { background: #3e7acc31; }
+.memory-calendar-summary { margin-block: 9px; font-size: 12px; opacity: .75; }
+.memory-calendar-records { display: grid; gap: 6px; }
+.memory-calendar-records button { display: flex; align-items: center; gap: 9px; text-align: left; overflow-wrap: anywhere; }
+.memory-calendar-records button small { display: block; opacity: .67; font-size: 11px; }
+.memory-calendar-panel { margin-block: 8px; padding: 10px; display: grid; gap: 9px; border-radius: 13px; background: var(--c-surface, #eee); }
+.memory-calendar-panel label { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; font-size: 13px; }
+.memory-calendar-panel :is(select, textarea, input:not([type="checkbox"])) { flex: 1 1 120px; }
+.memory-calendar-pills { display: flex; flex-wrap: wrap; gap: 5px; }

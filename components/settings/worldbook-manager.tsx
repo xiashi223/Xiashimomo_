@@ -418,6 +418,46 @@ export function WorldBookManager({ isActive = true }: { isActive?: boolean } = {
 
     // ── 条目级导入/导出（左滑「替换/导出」+ 底部「添加条目」菜单） ──
     const [addEntryMenuOpen, setAddEntryMenuOpen] = useState(false);
+    const wordInputRef = useRef<HTMLInputElement>(null);
+    const [importingWord, setImportingWord] = useState(false);
+    const importWordEntries = async (event: React.ChangeEvent<HTMLInputElement>) => {
+        const files = Array.from(event.currentTarget.files ?? []);
+        event.currentTarget.value = "";
+        const bookId = activeBook?.id;
+        if (!bookId || !files.length || importingWord) return;
+        setImportingWord(true);
+        const entries: WorldBookEntry[] = [];
+        const failed: string[] = [];
+        try {
+            const { default: JSZip } = await import("jszip");
+            for (const file of files) {
+                try {
+                    const archive = await JSZip.loadAsync(await file.arrayBuffer());
+                    const body = await archive.file("word/document.xml")?.async("string");
+                    if (!body) throw new Error("文档正文缺失");
+                    const xml = new DOMParser().parseFromString(body, "application/xml");
+                    if (xml.querySelector("parsererror")) throw new Error("文档损坏");
+                    const content = Array.from(xml.getElementsByTagNameNS("*", "p")).map(paragraph =>
+                        Array.from(paragraph.getElementsByTagName("*")).map(part => {
+                            if (part.localName === "t") return part.textContent;
+                            if (part.localName === "tab") return "\t";
+                            if (part.localName === "br" || part.localName === "cr") return "\n";
+                            return "";
+                        }).join("")
+                    ).join("\n").trim();
+                    if (!content) throw new Error("没有正文");
+                    entries.push({ ...makeNewEntry(), uid: crypto.randomUUID(), comment: file.name.replace(/\.docx$/i, ""), content });
+                } catch { failed.push(file.name); }
+            }
+            const book = loadWorldBooks().find(item => item.id === bookId);
+            if (book && entries.length) updateBook(book.id, { entries: [...entries, ...(book.entries ?? [])] });
+            if (failed.length) setImportError(`无法导入：${failed.join("、")}`);
+        } catch {
+            setImportError("读取 Word 文件失败。");
+        } finally {
+            setImportingWord(false);
+        }
+    };
     const entryFileInputRef = useRef<HTMLInputElement>(null);
     const entryImportModeRef = useRef<{ mode: "append" } | { mode: "replace"; uid: string } | null>(null);
 
@@ -560,6 +600,7 @@ export function WorldBookManager({ isActive = true }: { isActive?: boolean } = {
     return (
         <div ref={wbContainerRef} className="flex flex-col gap-5 h-full">
             <input type="file" accept=".json" className="hidden" ref={fileInputRef} onChange={handleImport} />
+            <input type="file" accept=".docx" multiple className="hidden" ref={wordInputRef} onChange={importWordEntries} />
             <input type="file" accept=".json" className="hidden" ref={entryFileInputRef} onChange={handleEntryImportFile} />
             {viewMode === "list" ? (
                 <>
@@ -1011,6 +1052,10 @@ export function WorldBookManager({ isActive = true }: { isActive?: boolean } = {
                             }}
                         >
                             <Upload size={16} /> 从 JSON 文件导入
+                        </button>
+                        <button type="button" className="ui-btn ui-btn-outline w-full" disabled={importingWord}
+                            onClick={() => { setAddEntryMenuOpen(false); wordInputRef.current?.click(); }}>
+                            <Upload size={16} /> 从 Word 文件导入
                         </button>
                     </div>
                 </BottomSheet>

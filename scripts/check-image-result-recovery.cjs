@@ -43,6 +43,9 @@ function load(fetcher, saved = new Map(), proxy = "", references = {}) {
       kvGet: key => saved.get(key), kvSet: (key, value) => saved.set(key, value), registerKvMigration() {},
     } : name === "./sha256-stream" ? { sha256TextHex: async text => crypto.createHash("sha256").update(text).digest("hex") }
       : name === "./chat-asset-storage" ? { getChatImageFromIndexedDB: async id => references[id] }
+      : name === "./image-call-log" ? {
+        startImageCall: () => crypto.randomUUID(), loadImageCalls: () => [], markImageCall() {},
+      }
       : name === "./image-generation-response" ? parser.exports
       : name === "./media-cache-storage" ? { storeMediaBlob: async () => "media-store://result" }
       : { throwIfAborted(signal) { if (signal?.aborted) throw new DOMException("Aborted", "AbortError"); } },
@@ -146,6 +149,9 @@ async function main() {
 
   // The real API route returns the completed URL before doing any CDN download.
   const route = { exports: {} };
+  const imageStatus = { exports: {} };
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync(path.join(root, "lib/server/image-call-status.ts"), "utf8"), tsOptions).outputText,
+    { module: imageStatus, exports: imageStatus.exports });
   let routeGenerations = 0;
   let legacyDownloads = 0;
   const routeSource = fs.readFileSync(path.join(root, "app/api/image-generation/route.ts"), "utf8");
@@ -159,7 +165,8 @@ async function main() {
       return json({ result: { output: [{ imageUrl: cdn }] } });
     },
     require: name => {
-      if (name === "next/server") return { NextResponse: { json: (body, options) => json(body, options.status) } };
+      if (name === "next/server") return { NextResponse: { json: (body, options) => json(body, options?.status) } };
+      if (name === "@/lib/server/image-call-status") return imageStatus.exports;
       if (name === "@/lib/image-generation-response") return parser.exports;
       if (name === "@/lib/novelai-image-config") return {};
       if (name === "@/lib/server-image-download") return { downloadGeneratedImage: async () => {
@@ -170,12 +177,17 @@ async function main() {
     },
   });
   const routeInput = { ...settings, prompt: "test" };
+  const requestId = crypto.randomUUID();
   const routeResponse = await route.exports.POST(new Request("http://localhost/api/image-generation", {
-    method: "POST", headers: { "x-image-result-url": "1", "x-stream-heartbeat": "1" }, body: JSON.stringify(routeInput),
+    method: "POST", headers: { "x-image-result-url": "1", "x-stream-heartbeat": "1", "x-image-request-id": requestId }, body: JSON.stringify(routeInput),
   }));
   const handoff = await parser.exports.readImageStreamResult(routeResponse, new AbortController());
   assert.equal(handoff.imageUrl, cdn);
   assert.equal(handoff.generationCompleted, true);
+  const lookup = await route.exports.GET({ nextUrl: new URL("http://localhost/api/image-generation?request=" + requestId + "&result=1") });
+  assert.equal((await lookup.json()).imageUrl, cdn, "a client can recover the same image after losing the original stream");
+  const unknown = await route.exports.GET({ nextUrl: new URL("http://localhost/api/image-generation?request=" + crypto.randomUUID()) });
+  assert.equal(unknown.status, 404);
   assert.equal(routeGenerations, 1);
   assert.equal(legacyDownloads, 0, "CDN latency must not delay the initial result handoff");
   const legacyRequest = await route.exports.POST(new Request("http://localhost/api/image-generation", {

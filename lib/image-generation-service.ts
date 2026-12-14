@@ -1,3 +1,4 @@
+import { imageCallServerResult, loadImageCalls, markImageCall, startImageCall } from "./image-call-log";
 import type { ImageGenerationSettings, NovelAiPreset } from "./settings-types";
 import { loadBindingConfig, loadImageGenerationSettings, loadUserIdentities, resolveBinding, DEFAULT_NOVELAI_PRESET } from "./settings-storage";
 import { applyImageGenerationBinding } from "./image-generation-binding";
@@ -30,6 +31,7 @@ export type ImageGenerationResult = {
   mimeType: string;
   prompt: string;
   usedReferenceImage: boolean;
+  requestId?: string;
   revisedPrompt?: string;
 };
 
@@ -41,7 +43,7 @@ type ImageGenerationApiResponse = {
 
 const PENDING_IMAGE_RESULTS_KEY = "ai_phone_pending_image_results_v1";
 registerKvMigration(PENDING_IMAGE_RESULTS_KEY);
-type PendingImageResult = { url: string; revisedPrompt?: string };
+type PendingImageResult = { url: string; revisedPrompt?: string; logId?: string };
 const pendingImageResults = new Map<string, PendingImageResult>();
 
 async function imageResultKey(params: { settings: ImageGenerationSettings; prompt: string; referenceImageDataUrl: string | null }): Promise<string> {
@@ -340,7 +342,7 @@ async function fetchImageUrlAsBase64(url: string, signal?: AbortSignal): Promise
   return readImage(response);
 }
 
-async function parseImageGenerationResponse(res: Response, controller: AbortController, resultKey: string, signal?: AbortSignal): Promise<ImageGenerationApiResponse> {
+async function parseImageGenerationResponse(res: Response, controller: AbortController, resultKey: string, signal?: AbortSignal, logId?: string): Promise<ImageGenerationApiResponse> {
   throwIfAborted(controller.signal);
   const contentType = (res.headers.get("content-type") || "").toLowerCase();
 
@@ -365,7 +367,14 @@ async function parseImageGenerationResponse(res: Response, controller: AbortCont
   const extracted = extractGeneratedImage(data);
   if (extracted?.kind === "url" && (data?.generationCompleted === true || (res.ok && !data?.error))) {
     // Keep the URL before touching the CDN, and give downloading its own timeout.
-    return recoverImageResult(resultKey, extracted, signal);
+    markImageCall(logId, { stage: "generated", recoverable: true });
+    try {
+      const result = await recoverImageResult(resultKey, extracted, signal);
+      return result;
+    } catch (error) {
+      markImageCall(logId, { stage: "download_failed" });
+      throw error;
+    }
   }
   if (!res.ok || data?.error || data?.httpStatus >= 400) {
     const detail = typeof data?.error === "string" ? data.error : data?.error?.message;
@@ -432,6 +441,7 @@ async function generateImageDirect(params: {
   prompt: string;
   referenceImageDataUrl: string | null;
   signal?: AbortSignal;
+  logId?: string;
   /** 走通用代理:请求发往代理地址,真实上游放进 x-upstream-base-url 头 */
   proxyBaseUrl?: string;
 }): Promise<ImageGenerationApiResponse> {
@@ -474,7 +484,7 @@ async function generateImageDirect(params: {
   const totalTimer = setTimeout(() => controller.abort(), 360_000);
   try {
     const res = await fetch(url, { method: "POST", headers, body, signal: controller.signal });
-    return await parseImageGenerationResponse(res, controller, resultKey, signal);
+    return await parseImageGenerationResponse(res, controller, resultKey, signal, params.logId);
   } catch (error) {
     throwIfAborted(signal);
     if (controller.signal.aborted && !pendingResult(resultKey)) {
@@ -502,6 +512,7 @@ async function generateImageViaServerOrProxy(params: {
   prompt: string;
   referenceImageDataUrl: string | null;
   signal?: AbortSignal;
+  logId?: string;
 }): Promise<ImageGenerationApiResponse> {
   if (IMAGE_GEN_PROXY_URL) {
     return generateImageDirect({ ...params, proxyBaseUrl: IMAGE_GEN_PROXY_URL });
@@ -514,12 +525,14 @@ async function generateImageViaServer(params: {
   prompt: string;
   referenceImageDataUrl: string | null;
   signal?: AbortSignal;
+  logId?: string;
 }): Promise<ImageGenerationApiResponse> {
   const { settings, prompt, referenceImageDataUrl, signal } = params;
   throwIfAborted(signal);
   const resultKey = await imageResultKey(params);
   const pending = pendingResult(resultKey);
   if (pending) return recoverImageResult(resultKey, pending, signal);
+  markImageCall(params.logId, { server: true });
   // 防"无限卡住":函数被平台中途击杀时流可能既不关闭也不报错。
   // 总超时 180s + 断流检测(心跳每 3s 一个字节,超过 25s 没有任何字节视为断流)。
   const controller = new AbortController();
@@ -531,7 +544,7 @@ async function generateImageViaServer(params: {
     // 避免托管平台对缓冲响应的 10~26s 超时把慢生图(30~120s)掐成 504。
     const res = await fetch("/api/image-generation", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1", "x-image-result-url": "1" },
+      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1", "x-image-result-url": "1", ...(params.logId ? { "x-image-request-id": params.logId } : {}) },
       signal: controller.signal,
       body: JSON.stringify({
         apiKey: settings.apiKey,
@@ -545,7 +558,7 @@ async function generateImageViaServer(params: {
     });
     throwIfAborted(signal);
 
-    return await parseImageGenerationResponse(res, controller, resultKey, signal);
+    return await parseImageGenerationResponse(res, controller, resultKey, signal, params.logId);
   } catch (error) {
     throwIfAborted(signal);
     if (controller.signal.aborted && !pendingResult(resultKey)) {
@@ -656,6 +669,7 @@ async function generateNovelAiViaServer(params: {
   preset: NovelAiPreset;
   prompt: string;
   signal?: AbortSignal;
+  logId?: string;
 }): Promise<ImageGenerationApiResponse> {
   const { apiKey, customUrl, preset, prompt, signal } = params;
   throwIfAborted(signal);
@@ -665,11 +679,12 @@ async function generateNovelAiViaServer(params: {
   if (signal) signal.addEventListener("abort", onOuterAbort, { once: true });
   const totalTimer = setTimeout(() => controller.abort(), 180_000);
 
+  markImageCall(params.logId, { server: true });
   try {
     const resolution = getNovelAiResolution(preset.resolution);
     const res = await fetch("/api/image-generation", {
       method: "POST",
-      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1" },
+      headers: { "Content-Type": "application/json", "x-stream-heartbeat": "1", ...(params.logId ? { "x-image-request-id": params.logId } : {}) },
       signal: controller.signal,
       body: JSON.stringify({
         provider: "novelai",
@@ -751,7 +766,7 @@ export function resolveConfiguredImageGenerationSettings(characterId?: string, a
   return applyImageGenerationBinding(loadImageGenerationSettings(), resolveBinding(loadBindingConfig(), characterId, appId).imageConfigId);
 }
 
-export async function generateImageFromConfiguredApi(params: {
+type ImageGenerationInput = {
   description: string;
   characterId?: string;
   /** 内容所属 APP；用于按“角色 > APP > 全局”解析生图方案。 */
@@ -769,7 +784,33 @@ export async function generateImageFromConfiguredApi(params: {
   persistResult?: boolean;
   settings?: ImageGenerationSettings;
   signal?: AbortSignal;
-}): Promise<ImageGenerationResult | null> {
+};
+
+export async function generateImageFromConfiguredApi(params: ImageGenerationInput): Promise<ImageGenerationResult | null> {
+  const settings = params.settings ?? resolveConfiguredImageGenerationSettings(params.characterId, params.appId);
+  if (!settings.enabled || !params.description.trim()) return null;
+  const config = settings.provider === "novelai" ? undefined : settings.openaiPresets?.find(item => item.id === settings.activeOpenAiPresetId);
+  const logId = startImageCall({
+    model: settings.provider === "novelai" ? "NovelAI" : (config?.model || settings.model),
+    source: params.appId || "生图",
+    mode: settings.provider === "novelai" ? (settings.novelai?.requestMode || settings.requestMode) : (config?.requestMode || settings.requestMode),
+  });
+  try {
+    const result = await runConfiguredImage({ ...params, settings }, logId);
+    markImageCall(logId, { stage: result ? (params.persistResult === false ? "received" : "saved") : "failed" });
+    return result ? { ...result, requestId: logId } : null;
+  } catch (cause) {
+    const stage = loadImageCalls().find(item => item.id === logId)?.stage;
+    if (stage !== "download_failed") {
+      const message = cause instanceof Error ? cause.message : "";
+      markImageCall(logId, { stage: /中断|超时|上游可能|跨域|abort/i.test(message) ? "unknown" : "failed" });
+    }
+    throw cause;
+  }
+}
+
+async function runConfiguredImage(params: ImageGenerationInput, logId: string): Promise<ImageGenerationResult | null> {
+
   const settings = params.settings ?? resolveConfiguredImageGenerationSettings(params.characterId, params.appId);
   const selection = params.referenceSelection;
   if (!settings.enabled) return null;
@@ -822,6 +863,7 @@ export async function generateImageFromConfiguredApi(params: {
       : activePreset;
 
     const novelAiRequestMode = settings.novelai?.requestMode || settings.requestMode;
+    markImageCall(logId, { model: requestPreset.model, mode: novelAiRequestMode });
     const novelAiCustomUrl = settings.novelai?.customUrlEnabled
       ? settings.novelai.customUrl?.trim()
       : undefined;
@@ -830,7 +872,7 @@ export async function generateImageFromConfiguredApi(params: {
     }
     const data = novelAiRequestMode === "direct"
       ? await generateNovelAiDirect({ apiKey: naiApiKey, customUrl: novelAiCustomUrl, preset: requestPreset, prompt: fullPrompt, signal: params.signal })
-      : await generateNovelAiViaServer({ apiKey: naiApiKey, customUrl: novelAiCustomUrl, preset: requestPreset, prompt: fullPrompt, signal: params.signal });
+      : await generateNovelAiViaServer({ apiKey: naiApiKey, customUrl: novelAiCustomUrl, preset: requestPreset, prompt: fullPrompt, signal: params.signal, logId });
 
     throwIfAborted(params.signal);
     const mimeType = data.mimeType || "image/png";
@@ -929,8 +971,8 @@ export async function generateImageFromConfiguredApi(params: {
   ), composition);
 
   const data = openaiSettings.requestMode === "direct"
-    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal })
-    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal });
+    ? await generateImageDirect({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal, logId })
+    : await generateImageViaServerOrProxy({ settings: openaiSettings, prompt, referenceImageDataUrl, signal: params.signal, logId });
 
   throwIfAborted(params.signal);
   const mimeType = data.mimeType || "image/png";
@@ -969,4 +1011,24 @@ export function hasUserReferenceImage(characterId?: string, appId = "chat"): boo
   if (!identityId) return false;
   const ref = loadImageGenerationSettings().userReferences?.[identityId];
   return Boolean(ref?.assetId && ref.enabled !== false);
+}
+
+export async function downloadImageCallResult(id: string) {
+  const item = loadImageCalls().find(entry => entry.id === id);
+  const result = item?.server ? await imageCallServerResult(id, true) : undefined;
+  const pending = Object.values(JSON.parse(kvGet(PENDING_IMAGE_RESULTS_KEY) || "{}") as Record<string, PendingImageResult>)
+    .find(entry => entry.logId === id);
+  let blob: Blob;
+  const url = result?.imageUrl || pending?.url;
+  if (url) {
+    const downloaded = await fetchImageUrlAsBase64(url);
+    blob = base64ToBlob(downloaded.b64, downloaded.mimeType || "image/png");
+  } else if (result?.b64) {
+    blob = base64ToBlob(result.b64, result.mimeType || "image/png");
+  } else {
+    throw new Error(result?.stage === "submitted" ? "模型还在处理，请稍后查看。" : "当前暂时无法取回原图。");
+  }
+  const { downloadFile } = await import("./download-utils");
+  await downloadFile(blob, generatedImageFilename("生图-" + id.slice(0, 8), blob.type));
+  if (item?.stage !== "saved") markImageCall(id, { stage: "received" });
 }

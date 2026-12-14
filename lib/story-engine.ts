@@ -1,3 +1,4 @@
+import { applyCalendarReply, calendarDate, calendarStream, calendarWritePrompt, loadMemoryCalendar, splitCalendarReply } from "./memory-calendar";
 import { loadShownImageDataUrl, STORY_REFERENCE_IMAGE_CONTEXT, formatStoryImageInput } from "./shown-image";
 import { loadCharacters } from "./character-storage";
 import {
@@ -293,16 +294,24 @@ export async function generateStoryCompletion(
   const userIdentity = sourceSession?.facingIdentity !== undefined ? sourceSession.facingIdentity : resolveUserIdentity(characterId, "story");
   const macroEngine = new MacroEngine(character.name, userIdentity?.name ?? "用户");
 
+  const calendarInput = [...history].reverse().find(message => message.role === "user");
+  const calendarScope = { characterId, identityId: userIdentity?.id };
+  const calendarDay = sourceSession?.storyDate || calendarDate(calendarInput?.createdAt ?? new Date().toISOString());
+  const calendarPrompt = calendarInput && !(options?.storyMemory?.independent ?? sourceSession?.independentStory)
+    ? calendarWritePrompt(loadMemoryCalendar(calendarScope), "story", calendarInput.rawContent, calendarDay) : "";
+  if (calendarPrompt) llmMessages.push({ role: "system", content: calendarPrompt });
+
   let rawOutput: string;
   if (options?.globalSettings?.streamingEnabled) {
     let receivedDelta = false;
+    const showDelta = calendarPrompt && options.onDelta ? calendarStream(options.onDelta) : options.onDelta;
     try {
       const streamed = await sendLLMStreamRequest(apiConfig, preset, llmMessages, regexes, {
         characterName: character.name,
       }, { skipOutputRegex: true, includeReasoning: true, appId: "story", appTags: ["story"], signal: options?.signal }, {
         onDelta: (text) => {
           receivedDelta = true;
-          options.onDelta?.(text);
+          showDelta?.(text);
         },
       });
       rawOutput = streamed.content;
@@ -321,6 +330,11 @@ export async function generateStoryCompletion(
     }, { skipOutputRegex: true, includeReasoning: true, appId: "story", appTags: ["story"], signal: options?.signal });
   }
 
+  const calendarReply = splitCalendarReply(rawOutput);
+  rawOutput = calendarReply.text;
+  if (calendarPrompt && calendarInput && !calendarInput.id.startsWith("story_auto_") && calendarReply.actions.length && !options?.signal?.aborted) {
+    void applyCalendarReply(calendarScope, "story", calendarInput.id, calendarInput.rawContent, calendarDay, calendarReply.actions, undefined, stripStoryIllustrationBlock(rawOutput)).catch(console.warn);
+  }
   const parsed = parseStoryResponse(stripStoryIllustrationBlock(rawOutput), regexes, {
     summaryTag,
     foldTags: effectiveFoldTags,
@@ -375,9 +389,9 @@ async function buildStoryPromptMessages(
   const timeAware = globalSettings?.timeAware !== false;
   const afterTimestamp = storyMemory?.inheritRecentMemory === false ? storyMemory.startedAt : undefined;
   const prepareContext = async (id: string, userName: string) => {
-    const timeline = await loadNativeTimelineAsync(id, { appId: "story", userName, afterTimestamp, timeAware, signal });
+    const timeline = await loadNativeTimelineAsync(id, { appId: "story", userName, afterTimestamp, timeAware, signal, excludeStorySessionId: sourceSession?.id, beforeStoryDate: sourceSession?.storyDate });
     throwIfAborted(signal);
-    return prepareShortTermContext(id, "story", { userName, history: historyMessages, afterTimestamp, timeAware, timeline });
+    return prepareShortTermContext(id, "story", { userName, history: historyMessages, afterTimestamp, timeAware, timeline, calendarIdentityId: userIdentity?.id ?? null });
   };
   const context = independent
     ? {
@@ -492,7 +506,7 @@ async function buildStoryPromptMessages(
   if (independent) {
     messages.push({ role: "system", content: `# 独立剧情隔离规则\n本分线只使用角色基础设定、已绑定世界书${openingSnapshot ? "、用户允许的开场最近记忆快照" : ""}和本分线内已经发生的内容。${openingSnapshot ? "开场快照是唯一允许的外部经历参考，不补入创建之后的新记忆。" : "不得读取或推断角色短期记忆。"}不得额外读取核心记忆、长期记忆、日程、关系网、住宅状态、线上私聊/群聊、悬浮小手机内容或其他剧情分线。世界书属于世界设定，仍然有效。` });
   }
-  if (settingsPrompt) messages.push({ role: "system", content: settingsPrompt });
+  if (settingsPrompt) messages.push({ role: "system", content: [sourceSession?.storyDate && "本段剧情时间：" + sourceSession.storyDate + "。新段落从当前场景继续。", settingsPrompt].filter(Boolean).join("\n") });
   if (!independent && settings?.floatingPhoneInContext && floatingChatContext?.trim()) {
     messages.push({ role: "system", content: `# 悬浮小手机最近线上聊天\n以下记录用于衔接线上与线下剧情，不要逐字复述：\n${floatingChatContext.trim()}` });
   }

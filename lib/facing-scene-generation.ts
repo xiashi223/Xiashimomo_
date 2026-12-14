@@ -101,7 +101,7 @@ export async function renderFacingVisual(plan: ScenePlan, base: FacingAsset | un
   const roster = plan.depictedCharacterIds ?? (participantIds.length === 1 ? [character.id] : undefined);
   const explicitReferenceImages = textOnly ? [] : await depictedImageReferences({ appId: "facing", leadId: character.id,
     participantIds, depictedCharacterIds: roster, userVisible: plan.userVisible, includeUser: plan.userVisible,
-    source: options.referenceSource ?? "character", signal });
+    source: "character", signal });
   // A composite portrait can contain an off-camera character. Only background assets qualify.
   if (!textOnly && base?.category === "scene" && base.composition !== "full") {
     const sceneImage = await stillSceneReference(base, signal);

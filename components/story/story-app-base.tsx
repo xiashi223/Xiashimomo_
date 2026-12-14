@@ -1414,7 +1414,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
     activateStorySession(session);
   }
 
-  async function handleStoryBranchCreate(input: { name: string; inheritRecentMemory: boolean; independentStory: boolean; readOpeningRecentMemory?: boolean }) {
+  async function handleStoryBranchCreate(input: { name: string; storyDate?: string; inheritRecentMemory: boolean; independentStory: boolean; readOpeningRecentMemory?: boolean }) {
     if (!activeOwnerId || !activeCharacterId) return;
     const mainSession = loadStorySessionsForOwner(activeOwnerType, activeOwnerId).find((session) => (session.branchId || "main") === "main") || currentSession || undefined;
     const session = await createStorySessionWithOpeningMemory(activeCharacterId, {
@@ -1423,6 +1423,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       participantIds: activeGroup?.characterIds || [activeCharacterId],
       branchId: `branch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
       branchName: input.name,
+      storyDate: input.storyDate,
       inheritRecentMemory: input.inheritRecentMemory,
       independentStory: input.independentStory,
       readOpeningRecentMemory: input.readOpeningRecentMemory,
@@ -1528,12 +1529,15 @@ export function StoryApp({ onClose }: StoryAppProps) {
 
   async function handleMergeStoryBranches(sessionIds: string[], deleteSources: boolean) {
     const result = await mergeStoryBranchesIntoMain(activeOwnerType, activeOwnerId, sessionIds, deleteSources);
-    if (!result.mergedSessionIds.length) {
-      alert("所选分线没有新的待合并内容；独立剧情不参与合并，旧消息不会重复加入。");
-      return;
-    }
-    setStorageVersion((value) => value + 1);
-    alert(`已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条剧情消息${deleteSources ? "，原分线已删除" : ""}${result.skippedSessionIds.length ? `；跳过 ${result.skippedSessionIds.length} 条不可合并的剧情` : ""}。`);
+    if (!result.mergedSessionIds.length) throw new Error("所选分线没有待合并内容。");
+    const main = loadStorySessionsForOwner(activeOwnerType, activeOwnerId)
+      .find(session => (session.branchId || "main") === "main");
+    if (main) activateStorySession(main);
+    setComposerCatalogOpen(false);
+    setSettingsOpen(false);
+    window.dispatchEvent(new CustomEvent("global-notice", {
+      detail: `已合并 ${result.mergedSessionIds.length} 条分线、${result.copiedMessageCount} 条消息`,
+    }));
   }
 
   async function handleQuickStoryCreate() {
@@ -1709,7 +1713,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       const result = await generateStoryCompletion(characterId, historyForGeneration, {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
+        settings: loadStorySessions().find(session => session.id === sessionId)?.settings,
         globalSettings: storyGlobalSettings,
         round: nextStoryRound(sessionId),
         floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
@@ -2265,7 +2269,7 @@ export function StoryApp({ onClose }: StoryAppProps) {
       const result = await generateStoryCompletion(characterId, contextMessages, {
         sessionFoldTags: currentSession?.foldTags,
         sessionContextExcludedTags: currentSession?.contextExcludedTags,
-        settings: currentSession?.settings,
+        settings: loadStorySessions().find(session => session.id === sessionId)?.settings,
         globalSettings: storyGlobalSettings,
         round: firstDiscardedMessage?.role === "assistant" ? firstDiscardedMessage.round : nextStoryRound(sessionId),
         floatingChatContext: currentSession?.independentStory ? "" : floatingChatContext,
@@ -2392,6 +2396,10 @@ export function StoryApp({ onClose }: StoryAppProps) {
           onClose={() => setSettingsOpen(false)}
           onUiPrefsChange={(next) => applySessionUpdates({ uiPrefs: next })}
           onSettingsChange={(next) => applySessionUpdates({ settings: next })}
+          onSettingsPatch={(patch) => {
+            const latest = loadStorySessions().find(session => session.id === activeSessionId);
+            if (latest) applySessionUpdates({ settings: { ...latest.settings, ...patch } });
+          }}
           onGlobalSettingsChange={updateStoryGlobal}
           onSchemeRepoChange={saveStorySchemeRepository}
           onTagsChange={(foldTags, contextExcludedTags) => {
